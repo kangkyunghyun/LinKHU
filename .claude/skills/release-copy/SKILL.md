@@ -75,7 +75,7 @@ cat "docs/releases/v$VERSION.md"
 
 - `docs/copy/1-1-STORE-LISTING.md` — **버전별 변경 목록을 넣지 않는다** (MUST). 3단계에서 고른 기능과 서비스 개수만 고친다. 바뀐 게 없으면 문서도 대시보드도 건드리지 않는다. 바뀌었으면 [스펙 §7-6](../../../docs/spec/7-6-STORE.md)에 따라 세 대시보드 설명에 붙여 넣는다.
 - `docs/copy/1-2-COMMUNITY-POST.md` — **버전별 변경 목록을 넣지 않는다** (MUST). 3단계에서 고른 "계속 알릴 기능"만 기능 목록에 한 줄로 더하고, 대괄호 섹션 제목을 새로 만들지 않는다. 그럴 것이 없어도 **사용 지표는 다시 센다.** 제목과 맺음말은 그대로 둔다.
-  설치 안내는 브라우저별 스토어 링크 세 개와 홈페이지 링크(`https://kangkyunghyun.github.io/LinKHU/?utm_source=everytime`)를 함께 둔다.
+  설치 안내는 브라우저별 스토어 링크 세 개와 홈페이지 링크(`https://linkhu.nageunelab.com/?utm_source=everytime`)를 함께 둔다.
   PC에서 읽는 사람은 홈페이지를 거치지 않고 바로 설치해야 한다(이슈 [#253](https://github.com/kangkyunghyun/LinKHU/issues/253)).
   커뮤니티 유입의 상당수는 확장을 설치할 수 없는 모바일 인앱 브라우저라, 홈페이지 링크는 그 방문자에게 PC 설치 경로를 안내하는 몫으로 남긴다.
 

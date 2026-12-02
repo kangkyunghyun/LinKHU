@@ -4,7 +4,7 @@
 
   // 모바일에서 PC로 옮길 주소. QR 이미지(assets/pc-install-qr.png)는
   // utm_source=qr을 붙인 같은 주소를 가리킨다.
-  const PC_INSTALL_URL = "https://kangkyunghyun.github.io/LinKHU/";
+  const PC_INSTALL_URL = "https://linkhu.nageunelab.com/";
 
   // 확장(src/feedback.js)과 같은 Google Form을 사용한다. 값을 바꿀 때는 함께 갱신한다.
   const FEEDBACK_CONFIG = {

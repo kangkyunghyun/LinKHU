@@ -1,7 +1,7 @@
 # 1-2. 커뮤니티 홍보글
 
 에브리타임 등 커뮤니티에 올리는 홍보 글 원본이다.
-스토어 설명의 원본은 [문구 §1-1-1](1-1-STORE-LISTING.md#1-1-1-한국어)이며 여기서 반복하지 않는다. 변경 이력은 [홈페이지의 업데이트 섹션](https://kangkyunghyun.github.io/LinKHU/#releases)이 맡는다.
+스토어 설명의 원본은 [문구 §1-1-1](1-1-STORE-LISTING.md#1-1-1-한국어)이며 여기서 반복하지 않는다. 변경 이력은 [홈페이지의 업데이트 섹션](https://linkhu.nageunelab.com/#releases)이 맡는다.
 
 ```text
 §1-2-1   한국어                                          커뮤니티에 게시하는 제목과 본문
@@ -43,7 +43,7 @@ Whale: https://store.whale.naver.com/detail/njhgalaophlilmhapklabocladclmhoc
 Firefox: https://addons.mozilla.org/ko/firefox/addon/linkhu
 
 휴대폰으로 보고 계신다면 아래 홈페이지를 PC에서 열어 주세요.
-https://kangkyunghyun.github.io/LinKHU/?utm_source=everytime
+https://linkhu.nageunelab.com/?utm_source=everytime
 
 빠진 사이트가 있다면 댓글로 알려 주세요. 확인하는 대로 추가하겠습니다.
 ```

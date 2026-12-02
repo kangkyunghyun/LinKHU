@@ -3,7 +3,7 @@
 # <img align="left" src="src/icons/icon48.png"/>LinKHU
 
 Jump to Kyung Hee University's most-used web services with a single click.
-Visit the [homepage](https://kangkyunghyun.github.io/LinKHU/) for a quick overview of the main features.
+Visit the [homepage](https://linkhu.nageunelab.com/) for a quick overview of the main features.
 
 <p>
   <a href="https://github.com/kangkyunghyun/LinKHU/releases/latest"><img alt="GitHub Release" src="https://img.shields.io/github/v/release/kangkyunghyun/LinKHU?style=flat-square&logo=github&label=release"></a>
@@ -121,7 +121,8 @@ LinKHU/
 ## 🐛 Bug Reports & Contributing
 
 Reports and contributions via Issues and Pull Requests are always welcome.
-For quick suggestions, you can also use the feedback form in the extension or on the [homepage](https://kangkyunghyun.github.io/LinKHU/).
+For quick suggestions, you can also use the feedback form in the extension or on the [homepage](https://linkhu.nageunelab.com/).
+The [privacy policy](https://linkhu.nageunelab.com/privacy/) (Korean) explains how feedback and homepage visit statistics are handled.
 
 - Bug reports: use the Bug Report template.
 - Service requests: fill in the Service Request template with the service name, URL, category, and icon info.
