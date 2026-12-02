@@ -45,6 +45,13 @@ test("privacy policy names what the landing actually uses", () => {
   }
 });
 
+test("both pages name the operator in the footer", () => {
+  for (const markup of [landing, policy]) {
+    assert.match(markup, /운영\s+<a href="https:\/\/nageunelab\.com"/);
+  }
+  assert.ok(policy.includes("mailto:privacy@nageunelab.com"));
+});
+
 test("privacy policy page carries no analytics", () => {
   assert.ok(!/googletagmanager|gtag\(/.test(policy));
 });
