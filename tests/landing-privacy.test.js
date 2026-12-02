@@ -9,8 +9,13 @@ const read = (...parts) => fs.readFileSync(path.join(LANDING_ROOT, ...parts), "u
 const landing = read("index.html");
 const policy = read("privacy", "index.html");
 
-test("landing footer links to the privacy policy page", () => {
+test("landing footer and the options page link to the privacy policy page", () => {
   assert.ok(landing.includes('href="privacy/"'), "푸터가 처리방침으로 연결해야 한다");
+  const options = fs.readFileSync(path.join(__dirname, "..", "src", "options.html"), "utf8");
+  assert.ok(
+    options.includes('href="https://linkhu.nageunelab.com/privacy/"'),
+    "설정 화면이 처리방침으로 연결해야 한다",
+  );
 });
 
 test("privacy policy keeps its thirteen numbered sections and a matching table of contents", () => {

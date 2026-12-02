@@ -37,6 +37,7 @@ https://github.com/kangkyunghyun/LinKHU/blob/main/docs/supported-services.md
 사이트 추가나 개선 의견은 확장 프로그램이나 홈페이지의 [문의하기]에서 유형을 골라 보낼 수 있습니다.
 Github Issue와 Pull Request를 통한 기여도 환영합니다.
 홈페이지: https://linkhu.nageunelab.com/
+개인정보 처리방침: https://linkhu.nageunelab.com/privacy/
 
 도움이 되었다면 스토어 리뷰와 Github Stars 부탁드립니다. Stars는 개발자를 춤추게 합니다.
 https://github.com/kangkyunghyun/LinKHU
