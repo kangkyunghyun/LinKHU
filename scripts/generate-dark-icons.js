@@ -8,10 +8,16 @@ const SRC_ROOT = path.join(PROJECT_ROOT, "src");
 const IMAGES_ROOT = path.join(SRC_ROOT, "images");
 const DARK_ROOT = path.join(IMAGES_ROOT, "dark");
 
-// 다크 카드 위에서 읽히는 값. 무채색은 --color-text-muted와 같은 값이라
-// 아이콘이 주변 보조 텍스트와 같은 무게로 보인다.
-const GRAY_TARGET = [0xa1, 0xa1, 0xaa];
-const RED_TARGET = [0xd9, 0x4a, 0x52];
+// 다크 카드 위에서 또렷한 값. 무채색은 보조 텍스트보다 밝아 아이콘이 서비스 이름과
+// 비슷한 무게로 보이고, 붉은 계열은 확장 다크 주색과 같아 검은 바탕에 묻히지 않는다.
+const GRAY_TARGET = [0xd4, 0xd4, 0xd8];
+const RED_TARGET = [0xff, 0x4d, 0x52];
+// 라이트에서 옅은 빨강 면은 반투명 빨강으로 저장돼 있다. 어두운 바탕에서는 같은 알파가
+// 훨씬 어둡게 보여 면이 묻히므로 붉은 계열의 알파만 이 지수로 끌어올린다.
+// 배경을 걷고 남은 아주 옅은 알파까지 올리면 아이콘 뒤에 붉은 상자가 비치므로
+// 하한보다 옅은 픽셀은 그대로 둔다.
+const RED_ALPHA_GAMMA = 0.7;
+const RED_BOOST_MIN_ALPHA = 32;
 const DARK_CARD = [0x16, 0x16, 0x16];
 
 function toLinear(value) {
@@ -220,7 +226,10 @@ function toDark({ width, height, pixels }) {
       const min = Math.min(...source);
       const softness = min < 120 ? 1 : Math.max(0.35, 1 - (min - 120) / 160);
       [out[i], out[i + 1], out[i + 2]] = RED_TARGET;
-      out[i + 3] = Math.round(out[i + 3] * softness);
+      const alpha = out[i + 3] * softness;
+      out[i + 3] = Math.round(
+        alpha < RED_BOOST_MIN_ALPHA ? alpha : 255 * (alpha / 255) ** RED_ALPHA_GAMMA,
+      );
       continue;
     }
 
