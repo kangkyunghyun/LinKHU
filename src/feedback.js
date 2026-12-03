@@ -13,8 +13,22 @@ const FEEDBACK_CONFIG = {
 
 const FEEDBACK_TYPES = ["오류 제보", "기능 건의", "기타"];
 
+// Firefox 내장 데이터 수집 동의에서 문의하기가 보내는 개인 데이터 분류(스펙 6-1-7).
+// 매니페스트의 data_collection_permissions.optional과 같은 값이어야 한다.
+const DATA_COLLECTION = {
+  message: "personalCommunications",
+  email: "personallyIdentifyingInfo",
+};
+
+const CONSENT_DECLINED = "전송에 동의하지 않아 보내지 않았습니다. GitHub 이슈로도 남길 수 있습니다.";
+const CONSENT_DECLINED_WITH_EMAIL =
+  "전송에 동의하지 않아 보내지 않았습니다. 이메일을 지우면 문의 내용만 보낼 수 있습니다.";
+
 const Feedback = {
   FEEDBACK_TYPES,
+  DATA_COLLECTION,
+  CONSENT_DECLINED,
+  CONSENT_DECLINED_WITH_EMAIL,
   isConfigured(config = FEEDBACK_CONFIG) {
     return Boolean(config.formUrl && config.messageEntry);
   },
@@ -35,6 +49,36 @@ const Feedback = {
   async submit(message, email, type) {
     const { url, body } = this.createSubmission(message, email, type);
     await fetch(url, { method: "POST", mode: "no-cors", body });
+  },
+
+  // 이번 전송에 필요한 동의 분류. 문의 내용은 늘, 이메일은 적었을 때만 더한다.
+  dataCollectionFor(email) {
+    return email ? [DATA_COLLECTION.message, DATA_COLLECTION.email] : [DATA_COLLECTION.message];
+  },
+
+  // 내장 동의를 지원하는 Firefox면 permissions API를, Chrome과 Whale이면 null을 돌려준다.
+  // 지원 여부는 getAll() 결과에 data_collection 키가 있는지로 가린다.
+  async detectDataConsent(scope = globalThis) {
+    const permissions = scope.browser && scope.browser.permissions;
+    if (!permissions || typeof permissions.getAll !== "function") return null;
+    try {
+      const granted = await permissions.getAll();
+      return granted && "data_collection" in granted ? permissions : null;
+    } catch (error) {
+      return null;
+    }
+  },
+
+  // 동의 요청은 사용자 동작 처리기 안에서만 할 수 있어, 보내기 처리에서 다른 비동기
+  // 작업보다 먼저 부른다. 이미 허용한 분류는 창 없이 통과한다. 지원하지 않으면 바로 통과.
+  async requestDataConsent(permissions, email) {
+    if (!permissions) return true;
+    try {
+      return await permissions.request({ data_collection: this.dataCollectionFor(email) });
+    } catch (error) {
+      console.error("데이터 수집 동의 요청 실패:", error);
+      return false;
+    }
   },
 };
 
@@ -69,6 +113,12 @@ function initFeedbackForm() {
   });
   typeContainer.replaceChildren(...typeButtons);
 
+  // 동의 지원 여부는 미리 알아 둔다. 보내기를 누른 뒤에 알아보면 그 사이 사용자 동작이 끊긴다.
+  let consentApi = null;
+  Feedback.detectDataConsent().then((api) => {
+    consentApi = api;
+  });
+
   // 이메일 질문(entry)이 연결된 경우에만 입력란을 보여준다.
   if (emailInput) {
     emailInput.hidden = !FEEDBACK_CONFIG.emailEntry;
@@ -101,6 +151,13 @@ function initFeedbackForm() {
     if (!Feedback.isConfigured()) {
       status.textContent =
         "문의 채널이 아직 준비되지 않았습니다. 잠시 후 다시 시도해주세요.";
+      return;
+    }
+
+    // 이 처리기의 첫 비동기 호출이어야 한다(스펙 6-1-7).
+    const consented = await Feedback.requestDataConsent(consentApi, email);
+    if (!consented) {
+      status.textContent = email ? CONSENT_DECLINED_WITH_EMAIL : CONSENT_DECLINED;
       return;
     }
 
