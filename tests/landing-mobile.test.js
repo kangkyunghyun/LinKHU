@@ -49,7 +49,7 @@ test("mobile install guide markup and QR asset stay in sync", () => {
     "QR 이미지 파일이 있어야 한다",
   );
   // QR 이미지를 다시 만들 때 쓸 대상 주소. landing.js 주석과 함께 유지한다.
-  assert.equal(QR_TARGET_URL, "https://kangkyunghyun.github.io/LinKHU/?utm_source=qr");
+  assert.equal(QR_TARGET_URL, "https://linkhu.nageunelab.com/?utm_source=qr");
 });
 
 // landing/landing.js는 브라우저 전역에서 스스로 초기화한다. 검색·피드백 요소는 없는 문서를

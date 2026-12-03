@@ -334,7 +334,7 @@ GitHub 릴리스로`"]
 | --- | --- |
 | 기기 판정 | 사용자 에이전트에 Android, iPhone, iPad, iPod, Windows Phone이 있으면 휴대폰. Macintosh이면서 터치 지점이 2개 이상이면 iPad. 데스크톱 모드로 연 Android 태블릿은 PC |
 | 휴대폰 | 히어로 버튼 아래에 안내를 보임. PC에서는 숨김 |
-| 안내 | 제목 "LinKHU는 PC 브라우저에서 설치할 수 있습니다", 설명 "지금 보는 주소를 PC로 옮기면 바로 설치할 수 있습니다.", 주소 `https://kangkyunghyun.github.io/LinKHU/` |
+| 안내 | 제목 "LinKHU는 PC 브라우저에서 설치할 수 있습니다", 설명 "지금 보는 주소를 PC로 옮기면 바로 설치할 수 있습니다.", 주소 `https://linkhu.nageunelab.com/` |
 | 링크 복사 | 위 주소를 클립보드에 복사함 |
 | QR 코드 보기 | QR 코드를 펼치고 버튼 이름을 "QR 코드 숨기기"로 바꿈. 다시 누르면 접음 |
 | QR 코드 | `200×200`. 같은 주소에 `utm_source=qr`을 붙인 값. 설명 "PC나 다른 기기의 카메라로 스캔하세요." |

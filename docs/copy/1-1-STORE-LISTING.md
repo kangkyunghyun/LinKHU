@@ -2,7 +2,7 @@
 
 Chrome Web Store, Firefox Add-ons, Whale Store에 사용하는 스토어 설명 원본이다.
 핵심 가치와 검색어(경희대학교, 인포21, e-campus 등)를 첫 문단에 둔다.
-버전별 변경 목록은 두지 않는다. 변경 이력은 [홈페이지의 업데이트 섹션](https://kangkyunghyun.github.io/LinKHU/#releases)이 맡는다.
+버전별 변경 목록은 두지 않는다. 변경 이력은 [홈페이지의 업데이트 섹션](https://linkhu.nageunelab.com/#releases)이 맡는다.
 
 ```text
 §1-1-1   한국어                                          스토어에 제출하는 설명 원문
@@ -36,7 +36,8 @@ https://github.com/kangkyunghyun/LinKHU/blob/main/docs/supported-services.md
 [문의 및 기여]
 사이트 추가나 개선 의견은 확장 프로그램이나 홈페이지의 [문의하기]에서 유형을 골라 보낼 수 있습니다.
 Github Issue와 Pull Request를 통한 기여도 환영합니다.
-홈페이지: https://kangkyunghyun.github.io/LinKHU/
+홈페이지: https://linkhu.nageunelab.com/
+개인정보 처리방침: https://linkhu.nageunelab.com/privacy/
 
 도움이 되었다면 스토어 리뷰와 Github Stars 부탁드립니다. Stars는 개발자를 춤추게 합니다.
 https://github.com/kangkyunghyun/LinKHU

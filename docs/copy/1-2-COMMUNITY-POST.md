@@ -1,7 +1,7 @@
 # 1-2. 커뮤니티 홍보글
 
 에브리타임 등 커뮤니티에 올리는 홍보 글 원본이다.
-스토어 설명의 원본은 [문구 §1-1-1](1-1-STORE-LISTING.md#1-1-1-한국어)이며 여기서 반복하지 않는다. 변경 이력은 [홈페이지의 업데이트 섹션](https://kangkyunghyun.github.io/LinKHU/#releases)이 맡는다.
+스토어 설명의 원본은 [문구 §1-1-1](1-1-STORE-LISTING.md#1-1-1-한국어)이며 여기서 반복하지 않는다. 변경 이력은 [홈페이지의 업데이트 섹션](https://linkhu.nageunelab.com/#releases)이 맡는다.
 
 ```text
 §1-2-1   한국어                                          커뮤니티에 게시하는 제목과 본문
@@ -33,7 +33,7 @@
 - 매일 모든 사이트가 열리는지 자동으로 확인하고, 주소가 바뀌면 업데이트로 반영되어 북마크를 고칠 필요 없음
 - 학점교류로 경희사이버대 강의를 듣는다면 포털과 LMS도 추가 가능
 
-Chrome, Whale, Firefox에서 무료로 사용하실 수 있으며, 광고, 로그인, 개인정보 수집이 없습니다.
+Chrome, Whale, Firefox에서 무료로 사용하실 수 있으며, 광고와 로그인이 없고 확장은 사용 기록을 보내지 않습니다.
 교내 사이트에 접근하는 권한이 없어 인포21 같은 사이트의 내용은 읽을 수 없고, 주소를 열어 주기만 합니다.
 코드는 GitHub에 공개되어 있어 직접 확인하실 수 있습니다.
 https://github.com/kangkyunghyun/LinKHU
@@ -43,7 +43,7 @@ Whale: https://store.whale.naver.com/detail/njhgalaophlilmhapklabocladclmhoc
 Firefox: https://addons.mozilla.org/ko/firefox/addon/linkhu
 
 휴대폰으로 보고 계신다면 아래 홈페이지를 PC에서 열어 주세요.
-https://kangkyunghyun.github.io/LinKHU/?utm_source=everytime
+https://linkhu.nageunelab.com/?utm_source=everytime
 
 빠진 사이트가 있다면 댓글로 알려 주세요. 확인하는 대로 추가하겠습니다.
 ```
