@@ -115,6 +115,7 @@ flowchart TB
 | 권한 | `storage` |
 | 호스트 권한 | `https://api.github.com/repos/kangkyunghyun/LinKHU/releases/latest` |
 | 탭 권한 | 요청하지 않음. 탭 열기와 현재 탭 이동은 권한 없이 동작함 |
+| Firefox 데이터 수집 선언 | 필수 `none`. 선택 `personalCommunications`(문의 내용), `personallyIdentifyingInfo`(문의에 적은 이메일). Chrome과 Whale은 이 선언을 읽지 않음 |
 | 팝업 단축키 | 제안값 `Ctrl+Shift+L`, macOS `Command+Shift+L`. 설명 "LinKHU 열기" |
 | 설정 페이지 | 확장 설정 페이지로 등록하고 탭에서 엶 |
 | 확장 아이콘 | 16, 48, 128px |

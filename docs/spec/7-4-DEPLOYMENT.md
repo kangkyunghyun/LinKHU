@@ -23,7 +23,7 @@
 | 브라우저 | 조건 |
 | --- | --- |
 | Chrome | Chrome Web Store 배포 |
-| Firefox | add-on ID `{7d6a54b3-2e1a-4f8a-96d0-1b2c3d4e5f6a}`<br>최소 버전 140.0<br>데이터 수집 권한 `none` 선언 |
+| Firefox | add-on ID `{7d6a54b3-2e1a-4f8a-96d0-1b2c3d4e5f6a}`<br>최소 버전 140.0<br>데이터 수집 선언: 필수 `none`, 선택 `personalCommunications`, `personallyIdentifyingInfo` |
 | Whale | Chromium 기반. Chrome용 패키지를 그대로 씀 |
 
 <br>

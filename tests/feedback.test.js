@@ -70,3 +70,61 @@ test("feedback sends the selected type separately without changing the message",
   });
   assert.deepEqual([...noEntry.body.entries()], [["entry.message", "문의 원문"]]);
 });
+
+test("the consent categories match the Firefox manifest declaration", () => {
+  const manifest = require("../src/manifest.json");
+  const declared = manifest.browser_specific_settings.gecko.data_collection_permissions;
+  assert.deepEqual(declared.required, ["none"]);
+  assert.deepEqual(
+    [...declared.optional].sort(),
+    Object.values(Feedback.DATA_COLLECTION).sort(),
+  );
+});
+
+test("the message always needs consent and the email adds its own category", () => {
+  assert.deepEqual(Feedback.dataCollectionFor(""), ["personalCommunications"]);
+  assert.deepEqual(Feedback.dataCollectionFor("khu@khu.ac.kr"), [
+    "personalCommunications",
+    "personallyIdentifyingInfo",
+  ]);
+});
+
+test("built-in consent is used only where getAll reports data_collection", async () => {
+  assert.equal(await Feedback.detectDataConsent({}), null);
+  const chromeLike = { browser: { permissions: { getAll: async () => ({ permissions: [] }) } } };
+  assert.equal(await Feedback.detectDataConsent(chromeLike), null);
+  const failing = { browser: { permissions: { getAll: async () => { throw new Error("x"); } } } };
+  assert.equal(await Feedback.detectDataConsent(failing), null);
+  const firefoxPermissions = { getAll: async () => ({ permissions: [], data_collection: [] }) };
+  assert.equal(
+    await Feedback.detectDataConsent({ browser: { permissions: firefoxPermissions } }),
+    firefoxPermissions,
+  );
+});
+
+test("consent requests the categories for this send and reports the answer", async () => {
+  assert.equal(await Feedback.requestDataConsent(null, "khu@khu.ac.kr"), true);
+
+  const requests = [];
+  const answering = (answer) => ({
+    request: async (query) => {
+      requests.push(query);
+      return answer;
+    },
+  });
+  assert.equal(await Feedback.requestDataConsent(answering(true), ""), true);
+  assert.equal(await Feedback.requestDataConsent(answering(false), "khu@khu.ac.kr"), false);
+  assert.deepEqual(requests, [
+    { data_collection: ["personalCommunications"] },
+    { data_collection: ["personalCommunications", "personallyIdentifyingInfo"] },
+  ]);
+
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    const throwing = { request: async () => { throw new Error("not a user action"); } };
+    assert.equal(await Feedback.requestDataConsent(throwing, ""), false);
+  } finally {
+    console.error = originalError;
+  }
+});
