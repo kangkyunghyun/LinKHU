@@ -14,10 +14,47 @@
       content="인포21부터 e-Campus, 수강신청까지. 자주 쓰는 경희대 웹서비스를 클릭 한 번으로 여세요."
     >
     <meta property="og:type" content="website">
-    <meta property="og:image" content="assets/store/promotion-tile.png">
+    <meta property="og:url" content="https://linkhu.nageunelab.com/">
+    <meta property="og:image" content="https://linkhu.nageunelab.com/assets/store/promotion-tile.png">
+    <meta property="og:site_name" content="LinKHU">
+    <meta property="og:locale" content="ko_KR">
+    <meta name="twitter:card" content="summary_large_image">
+    <!-- 네이버 서치어드바이저 소유 확인. 지우면 확인이 풀린다. -->
+    <meta name="naver-site-verification" content="7b5ab1b08467d3009441f52cc6244a5cc1f54436" />
     <title>LinKHU – 경희대 웹서비스를 한곳에</title>
+    <link rel="canonical" href="https://linkhu.nageunelab.com/">
     <link rel="icon" type="image/png" href="assets/linkhu-icon.png">
     <link rel="stylesheet" href="landing.css">
+
+    <!-- 검색 엔진이 읽는 제품 정보. 화면에 없는 값(평점 등)은 넣지 않는다 (스펙 4-1-5). -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "LinKHU",
+        "description": "경희대학교 학생을 위한 웹서비스 바로가기 브라우저 확장 프로그램, LinKHU",
+        "url": "https://linkhu.nageunelab.com/",
+        "applicationCategory": "BrowserApplication",
+        "operatingSystem": "Chrome, Firefox, Whale",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "KRW"
+        },
+        "sameAs": [
+          "https://chromewebstore.google.com/detail/ihidkmjkpfphgljieecfcikljaopcldp",
+          "https://addons.mozilla.org/ko/firefox/addon/linkhu",
+          "https://store.whale.naver.com/detail/njhgalaophlilmhapklabocladclmhoc",
+          "https://github.com/kangkyunghyun/LinKHU"
+        ],
+        "author": {
+          "@type": "Person",
+          "@id": "https://nageunelab.com/about/#person",
+          "name": "강경현",
+          "url": "https://nageunelab.com/about/"
+        }
+      }
+    </script>
 
     <!-- 첫 페인트 전에 테마 표식을 붙여야 하므로 동기 로드한다 (스펙 6-1-5). -->
     <script src="theme.js"></script>
