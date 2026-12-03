@@ -45,10 +45,11 @@ test("privacy policy names what the landing actually uses", () => {
   }
 });
 
-test("both pages name the operator in the footer", () => {
+test("both pages carry the copyright line in the footer", () => {
   for (const markup of [landing, policy]) {
-    assert.match(markup, /운영\s+<a href="https:\/\/nageunelab\.com"/);
+    assert.match(markup, /© 2026 <a href="https:\/\/nageunelab\.com\/"[^>]*>Nageune Lab/);
   }
+  assert.ok(policy.includes("나그네랩(대표 강경현)"), "처리방침 본문은 운영 명의를 밝혀야 한다");
   assert.ok(policy.includes("mailto:privacy@nageunelab.com"));
 });
 
