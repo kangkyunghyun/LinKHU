@@ -20,10 +20,9 @@ test("landing head carries one canonical and the sharing metadata", () => {
   assert.equal(attribute(landing, /property="og:site_name" content="([^"]+)"/), "LinKHU");
   assert.equal(attribute(landing, /property="og:locale" content="([^"]+)"/), "ko_KR");
   assert.equal(attribute(landing, /name="twitter:card" content="([^"]+)"/), "summary_large_image");
-  // 사업용 계정으로 옮기는 동안 옛 개인 계정 값도 둔다. 이전이 끝나면 옛 값을 뺀다.
   assert.deepEqual(
     [...landing.matchAll(/name="naver-site-verification" content="([^"]+)"/g)].map((match) => match[1]),
-    ["7b5ab1b08467d3009441f52cc6244a5cc1f54436", "cbc0685f28b9ef611300941b61e511917fa51058"],
+    ["cbc0685f28b9ef611300941b61e511917fa51058"],
   );
 
   const image = attribute(landing, /property="og:image" content="([^"]+)"/);

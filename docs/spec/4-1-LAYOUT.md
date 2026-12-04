@@ -323,7 +323,7 @@ Chromium 계열 기준으로 팝업 폭 320px에서 차례로 뺀다.
 | 처리방침 제목과 설명 | 제목은 "개인정보 처리방침"과 "LinKHU"를 세로선으로 이음. 설명 "LinKHU 확장 프로그램과 홈페이지의 개인정보 처리방침" |
 | 대표 주소 | 랜딩 `https://linkhu.nageunelab.com/`, 처리방침 `https://linkhu.nageunelab.com/privacy/`. 페이지마다 하나 |
 | 공유 정보 | 두 페이지 모두 주소는 대표 주소, 사이트 이름 `LinKHU`, 지역 `ko_KR`, 종류 `website`, 공유 제목은 문서 제목<br>랜딩은 공유 설명 "인포21부터 e-Campus, 수강신청까지. 자주 쓰는 경희대 웹서비스를 클릭 한 번으로 여세요.", 공유 이미지는 프로모션 타일(`440×280`)의 절대 주소, 카드 종류 `summary_large_image` |
-| 네이버 소유 확인 | 랜딩에만 둠. 값 두 개: 사업용 계정 nageunelab `cbc0685f28b9ef611300941b61e511917fa51058`(2026-12-04 등록), 옛 개인 계정 `7b5ab1b08467d3009441f52cc6244a5cc1f54436`(이전이 끝나면 뺌). 지우면 그 계정의 확인이 풀림 |
+| 네이버 소유 확인 | 랜딩에만 둠. 사업용 계정 nageunelab 값 `cbc0685f28b9ef611300941b61e511917fa51058`(2026-12-04 등록). 옛 개인 계정 태그는 2026-12-04에 뺐음. 지우면 확인이 풀림 |
 | 구조화 데이터 | 랜딩에 `SoftwareApplication` 하나<br>이름 `LinKHU`, 설명은 랜딩 설명과 같은 글, 주소는 대표 주소, 분류 `BrowserApplication`, 운영체제 `Chrome, Firefox, Whale`, 가격 `0` `KRW`<br>같은 대상의 주소는 세 스토어 설치 주소와 GitHub 저장소<br>만든 사람은 강경현, 주소 `https://nageunelab.com/about/`, 식별자 `https://nageunelab.com/about/#person`<br>펴낸 곳은 단체 `Nageune Lab`, 다른 이름 `나그네랩`, 주소 `https://nageunelab.com/`, 식별자 `https://nageunelab.com/#organization`<br>평점처럼 화면에 없는 값은 넣지 않음 |
 | `robots.txt` | 사이트 루트. 모든 크롤러에 전체 허용. 사이트맵 주소 `https://linkhu.nageunelab.com/sitemap.xml` |
 | `sitemap.xml` | 사이트 루트. 랜딩과 처리방침의 대표 주소 둘. 수정일은 적지 않음 |
