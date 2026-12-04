@@ -339,10 +339,17 @@ code {
   font-weight: 650;
   letter-spacing: -0.045em;
   line-height: 1.14;
+  text-wrap: balance;
 }
 
 .hero h1 span {
   color: var(--hero-accent);
+}
+
+/* 줄마다 블록이어야 balance가 그 줄을 고르게 나눈다. <br>로 나누면 제목 전체를 한 덩어리로 맞춰 마지막 어절 하나가 떨어진다. */
+.hero h1 span,
+.final h2 span {
+  display: block;
 }
 
 .hero-sub {
@@ -536,6 +543,7 @@ h2 {
   font-weight: 650;
   letter-spacing: -0.04em;
   line-height: 1.22;
+  text-wrap: balance;
 }
 
 .sub {
