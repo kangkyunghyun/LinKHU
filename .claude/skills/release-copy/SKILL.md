@@ -18,7 +18,7 @@ description: LinKHU 버전을 올린 뒤 사용자에게 알릴 문구를 쓸 �
 
 **버전별 변경 목록은 어느 글에도 두지 않는다** (MUST). 커뮤니티 글을 읽는 사람은 이전 버전을 모른다. `(v2.8.0 업데이트)`가 소개보다 먼저 오면 지난 버전을 아는 사람용 글로 읽혀 그냥 넘긴다. 스토어 글은 예전에 맨 아래 `[vX.Y.Z 업데이트]` 절을 두었지만, 릴리스마다 세 대시보드에 손으로 붙여 넣어야 해서 빠뜨리기 쉬워 뺐다(이슈 [#283](https://github.com/kangkyunghyun/LinKHU/issues/283)). 버전별 변경은 Firefox 버전 노트와 Whale 버전 설명에 릴리스 노트로 들어간다.
 
-**커뮤니티 글은 게시글 문법으로 쓴다** (MUST). `[주요 기능]` 같은 대괄호 섹션 제목, 리뷰·스타 요청은 스토어 문법이라 게시판에서는 광고로 읽혀 넘겨진다(이슈 [#196](https://github.com/kangkyunghyun/LinKHU/issues/196)). 제목에는 LinKHU를 넣어 제목만 본 사람도 이름으로 찾아 설치할 수 있게 한다(이슈 [#303](https://github.com/kangkyunghyun/LinKHU/issues/303)). 첫 문장은 독자가 겪는 불편이고, 첫 문단 안에서 이게 무엇인지 드러나야 한다. 기능은 소개 문장 아래 `-` 목록에 한 줄씩 두어 훑어보기 쉽게 한다(이슈 [#253](https://github.com/kangkyunghyun/LinKHU/issues/253)). 목록 밖 문장은 `~습니다.`체로 통일한다.
+**커뮤니티 글은 게시글 문법으로 쓴다** (MUST). `[주요 기능]` 같은 대괄호 섹션 제목과 스토어 리뷰 요청은 스토어 문법이라 게시판에서는 광고로 읽혀 넘겨진다(이슈 [#196](https://github.com/kangkyunghyun/LinKHU/issues/196)). GitHub Star 요청은 글 맨 아래 GitHub 링크 문장에 한 문장으로만 둔다(이슈 [#303](https://github.com/kangkyunghyun/LinKHU/issues/303)). 제목에는 LinKHU를 넣어 제목만 본 사람도 이름으로 찾아 설치할 수 있게 한다(이슈 [#303](https://github.com/kangkyunghyun/LinKHU/issues/303)). 첫 문장은 독자가 겪는 불편이고, 첫 문단 안에서 이게 무엇인지 드러나야 한다. 기능은 소개 문장 아래 `-` 목록에 한 줄씩 두어 훑어보기 쉽게 한다(이슈 [#253](https://github.com/kangkyunghyun/LinKHU/issues/253)). 목록 밖 문장은 `~습니다.`체로 통일한다.
 
 변경 이력이 필요한 사람은 **홈페이지의 업데이트 섹션**으로 간다(이슈 [#190](https://github.com/kangkyunghyun/LinKHU/issues/190)). 릴리스를 내면 자동으로 따라오므로 두 글이 그 일을 떠맡을 이유가 없어졌다.
 
