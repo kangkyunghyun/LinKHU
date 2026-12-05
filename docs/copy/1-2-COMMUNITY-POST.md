@@ -33,13 +33,14 @@
 - 자동 주소 업데이트 반영
 
 Chrome, Whale, Firefox 및 크로미움 기반 브라우저에서 무료로 쓸 수 있고, 광고와 로그인 없이 사용 기록도 보내지 않습니다.
-코드도 GitHub에 공개되어 있습니다.
-https://github.com/kangkyunghyun/LinKHU
 
 자세한 사항은 아래 페이지를 통해 확인해 주세요.
 https://linkhu.nageunelab.com/?utm_source=everytime
 
 빠진 사이트나 불편한 점이 있다면 댓글로 편하게 알려 주세요. 어떤 피드백이든 환영합니다.
+
+코드도 GitHub에 공개되어 있습니다.
+https://github.com/kangkyunghyun/LinKHU
 ```
 
 ## 1-2-2 갱신 절차
