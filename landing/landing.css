@@ -274,6 +274,24 @@ code {
   cursor: pointer;
 }
 
+.github-button {
+  height: 36px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+  border-radius: 999px;
+  color: var(--hero-muted);
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.github-button:hover {
+  background: color-mix(in srgb, var(--hero-fg) 8%, transparent);
+  color: var(--hero-fg);
+}
+
 .theme-toggle:hover {
   background: color-mix(in srgb, var(--hero-fg) 8%, transparent);
   color: var(--hero-fg);
@@ -613,13 +631,6 @@ h2 {
 
 .specimen {
   margin: 0;
-}
-
-.specimen figcaption {
-  margin-top: 12px;
-  color: var(--muted);
-  font-size: 13px;
-  text-align: center;
 }
 
 /* 검색 데모: 팝업의 검색창과 결과를 그대로 그린다 */
@@ -982,18 +993,6 @@ h2 {
   gap: 80px;
   padding: clamp(56px, 7vw, 80px) 0;
   border-block: 1px solid var(--line);
-}
-
-.note {
-  margin: 18px 0 0;
-  color: var(--muted);
-  font-size: 14px;
-}
-
-.note a {
-  color: var(--accent);
-  text-decoration: underline;
-  text-underline-offset: 3px;
 }
 
 .promises {

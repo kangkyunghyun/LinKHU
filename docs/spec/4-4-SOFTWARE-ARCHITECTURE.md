@@ -19,8 +19,8 @@
 | 외부 시스템 | 역할 | 연결 방식 |
 | --- | --- | --- |
 | 확장 로컬 저장소 | 팝업과 설정의 사용자 설정과 버전 캐시 | 확장 전용 저장소. 결과가 나중에 도착함 |
-| 브라우저 웹 저장소 | 랜딩의 테마와 릴리스 캐시 | 영구 저장소, 탭 세션 저장소 |
-| GitHub 릴리스 API | 팝업의 최신 버전, 랜딩의 릴리스 목록 | 인증 없는 조회 |
+| 브라우저 웹 저장소 | 랜딩의 테마, 릴리스와 Star 수 캐시 | 영구 저장소, 탭 세션 저장소 |
+| GitHub API | 팝업의 최신 버전, 랜딩의 릴리스 목록과 Star 수 | 인증 없는 조회 |
 | Google Forms | 세 화면의 문의 수집 | 응답을 읽지 않는 HTTP 전송 |
 | Google Analytics | 랜딩 방문과 이벤트 | 화면을 막지 않는 로드 |
 
@@ -41,7 +41,7 @@ flowchart TB
     subgraph OUT["`**외부 시스템**`"]
         direction LR
         GF["`**Google Forms**`"]
-        GH["`**GitHub 릴리스 API**`"]
+        GH["`**GitHub API**`"]
         GA["`**Google Analytics**`"]
     end
     P --> CS

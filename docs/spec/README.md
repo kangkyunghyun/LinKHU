@@ -20,7 +20,7 @@ flowchart LR
     O -->|확장 저장소| P
     O --> F["`**Google Forms**`"]
     P --> F
-    P --> G["`**GitHub 릴리스 API**`"]
+    P --> G["`**GitHub API**`"]
     L --> F
     L --> G
     L --> A["`**Google Analytics**`"]
