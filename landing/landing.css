@@ -1557,6 +1557,23 @@ h2 {
 }
 
 @media (max-width: 640px) {
+  .nav {
+    gap: 12px;
+  }
+
+  .nav-actions {
+    gap: 4px;
+  }
+
+  /* 메뉴 줄이 넘치지 않게 숫자만 접는다. 화면 읽기 이름에는 숫자가 남는다 */
+  .github-stars {
+    display: none;
+  }
+
+  .github-button {
+    padding: 0 4px;
+  }
+
   .hero,
   .final {
     margin-inline: 8px;
@@ -1617,6 +1634,13 @@ h2 {
 
   .copy {
     margin-left: 0;
+  }
+}
+
+/* 로고와 테마 버튼 사이에 버튼 하나가 더 들어갈 자리가 없다. 바닥글의 GitHub 링크가 받는다 */
+@media (max-width: 359px) {
+  .github-button {
+    display: none;
   }
 }
 
