@@ -21,7 +21,7 @@ LinKHU 스펙 세트를 읽고 고칠 때 필요한 문서와 코드 위치, 작
 | [4-5-STATE](4-5-STATE.md) | 저장 키, 사용자 설정과 내부 캐시, 즉시 반영형 설정, 비동기 결과의 순서 | 작성 완료 |
 | [4-6-SERVICE-ICON](4-6-SERVICE-ICON.md) | 서비스 아이콘 팔레트, 두 벌 체계, 생성기와 검증, 추가 절차 | 작성 완료 |
 | [4-7-SCREENSHOT](4-7-SCREENSHOT.md) | 스크린샷 세 장의 규격과 촬영 방식, 포털 촬영 시 개인정보 처리 | 작성 완료 |
-| [5-CONTRACT](5-CONTRACT.md) | 연동 대상과 시작 시점, 랜딩 산출물, GitHub 릴리스 API, Google Forms, Google Analytics와 각 예시, 공통 원칙 | 작성 완료 |
+| [5-CONTRACT](5-CONTRACT.md) | 연동 대상과 시작 시점, 랜딩 산출물, GitHub API, Google Forms, Google Analytics와 각 예시, 공통 원칙 | 작성 완료 |
 | [6-1-INTERACTION](6-1-INTERACTION.md) | 렌더, 키 입력, 이동, 설정 저장과 드래그, 테마 적용, 단축키 안내, 문의 전송, 설정 필터, 랜딩 검색과 업데이트 구역, 휴대폰 설치 안내, 버전 안내의 처리 순서 | 작성 완료 |
 | [6-2-DATA](6-2-DATA.md) | 지원 서비스 목록 스키마와 필드 규칙, 검증과 생성, 변경 절차 | 작성 완료 |
 | [7-1-ERROR-HANDLING](7-1-ERROR-HANDLING.md) | 데이터, 저장소, 네트워크, 자산 실패의 동작과 문구, 메인테이너 대응 | 작성 완료 |
@@ -71,7 +71,7 @@ LinKHU 스펙 세트를 읽고 고칠 때 필요한 문서와 코드 위치, 작
 | 팝업 | [src/popup.html](../../src/popup.html), [popup.css](../../src/popup.css), [popup.js](../../src/popup.js) | 4-1-1 팝업 영역, 6-1-1~6-1-3, 6-1-6 단축키 안내 |
 | 설정 | [src/options.html](../../src/options.html), [options.css](../../src/options.css), [options.js](../../src/options.js) | 4-1-2, 4-1-3 설정, 6-1-4 설정 저장, 6-1-6 단축키 안내 |
 | 테마와 토큰 | [src/theme.js](../../src/theme.js), [theme.css](../../src/theme.css) | 4-2-2 디자인 토큰 규칙, 4-3 테마, 6-1-5 테마 적용 |
-| 버전 안내 | [src/version.js](../../src/version.js) | 4-5-1 저장 키 목록, 5-3 GitHub 릴리스 API, 6-1-12 버전 안내 |
+| 버전 안내 | [src/version.js](../../src/version.js) | 4-5-1 저장 키 목록, 5-3 GitHub API, 6-1-12 버전 안내 |
 | 문의 | [src/feedback.js](../../src/feedback.js) | 5-4 Google Forms, 6-1-7 문의 유형 선택과 전송, 7-1-4 네트워크 실패 |
 | 확장 아이콘과 서비스 아이콘 | [src/icons/](../../src/icons/), [src/images/](../../src/images/), SVG 원본 [assets/icons/](../../assets/icons/) | 4-6 서비스 아이콘 |
 | 랜딩 | [landing/](../../landing/). 산출물은 `assets/services.json`, `assets/images/` | 3-3 화면별 범위, 4-1-5 랜딩, 4-3 테마, 5 계약, 6-1-9~6-1-11 랜딩 동작 |

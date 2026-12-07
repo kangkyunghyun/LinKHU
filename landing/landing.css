@@ -274,6 +274,24 @@ code {
   cursor: pointer;
 }
 
+.github-button {
+  height: 36px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+  border-radius: 999px;
+  color: var(--hero-muted);
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.github-button:hover {
+  background: color-mix(in srgb, var(--hero-fg) 8%, transparent);
+  color: var(--hero-fg);
+}
+
 .theme-toggle:hover {
   background: color-mix(in srgb, var(--hero-fg) 8%, transparent);
   color: var(--hero-fg);
@@ -613,13 +631,6 @@ h2 {
 
 .specimen {
   margin: 0;
-}
-
-.specimen figcaption {
-  margin-top: 12px;
-  color: var(--muted);
-  font-size: 13px;
-  text-align: center;
 }
 
 /* 검색 데모: 팝업의 검색창과 결과를 그대로 그린다 */
@@ -982,18 +993,6 @@ h2 {
   gap: 80px;
   padding: clamp(56px, 7vw, 80px) 0;
   border-block: 1px solid var(--line);
-}
-
-.note {
-  margin: 18px 0 0;
-  color: var(--muted);
-  font-size: 14px;
-}
-
-.note a {
-  color: var(--accent);
-  text-decoration: underline;
-  text-underline-offset: 3px;
 }
 
 .promises {
@@ -1558,6 +1557,23 @@ h2 {
 }
 
 @media (max-width: 640px) {
+  .nav {
+    gap: 12px;
+  }
+
+  .nav-actions {
+    gap: 4px;
+  }
+
+  /* 메뉴 줄이 넘치지 않게 숫자만 접는다. 화면 읽기 이름에는 숫자가 남는다 */
+  .github-stars {
+    display: none;
+  }
+
+  .github-button {
+    padding: 0 4px;
+  }
+
   .hero,
   .final {
     margin-inline: 8px;
@@ -1618,6 +1634,13 @@ h2 {
 
   .copy {
     margin-left: 0;
+  }
+}
+
+/* 로고와 테마 버튼 사이에 버튼 하나가 더 들어갈 자리가 없다. 바닥글의 GitHub 링크가 받는다 */
+@media (max-width: 359px) {
+  .github-button {
+    display: none;
   }
 }
 

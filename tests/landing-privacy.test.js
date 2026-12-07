@@ -39,6 +39,7 @@ test("privacy policy names what the landing actually uses", () => {
     ["api.github.com", "GitHub API"],
     ['"themeMode"', "themeMode"],
     ['"linkhu-releases"', "linkhu-releases"],
+    ['"linkhu-stars"', "linkhu-stars"],
   ]) {
     assert.ok(scripts.includes(needle), `랜딩이 ${label}을(를) 더는 쓰지 않으면 처리방침을 고친다`);
     assert.ok(policy.includes(label), `처리방침이 ${label}을(를) 밝혀야 한다`);
