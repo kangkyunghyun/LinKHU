@@ -159,7 +159,7 @@
           <tbody>
             <tr>
               <th scope="row">문의·제안</th>
-              <td>접수한 날부터 1년, 그 후 파기. 이용자가 삭제를 요구하면 바로 파기</td>
+              <td>접수한 날부터 1년, 그 후 파기. Slack으로 보낸 문의 알림은 전송일부터 1년. 이용자가 삭제를 요구하면 바로 파기</td>
             </tr>
             <tr>
               <th scope="row">방문 통계</th>
@@ -180,9 +180,9 @@
       <h2 id="p4">4. 파기 절차와 방법</h2>
       <p>
         보유 기간이 지나거나 처리 목적을 이룬 개인정보는 지체 없이 파기합니다. 문의 응답은
-        Google Forms의 응답과 연결된 응답 시트의 행을 함께 지웁니다. 종이 문서는 만들지
+        Google Forms의 응답과 연결된 응답 시트의 행, Slack으로 보낸 문의 알림을 함께 지웁니다. 종이 문서는 만들지
         않습니다. Google Analytics 데이터는 보관 기간이 지나면 Google이 자동으로
-        삭제합니다.
+        삭제합니다. 이용자가 삭제를 요구하면 응답 시트의 행과 Slack 알림을 바로 지웁니다.
       </p>
 
       <h2 id="p5">5. 제3자 제공</h2>
@@ -204,8 +204,8 @@
             <tr>
               <th scope="row">Google LLC</th>
               <td>
-                문의·제안 접수와 보관(Google Forms), 홈페이지 방문과 이용 통계 분석(Google
-                Analytics 4)
+                문의·제안 접수와 보관(Google Forms), 문의 알림 전송(Google Apps Script), 홈페이지
+                방문과 이용 통계 분석(Google Analytics 4)
               </td>
             </tr>
             <tr>
@@ -214,6 +214,10 @@
                 홈페이지 호스팅과 전송(GitHub Pages), 버전 정보, 업데이트 내역, Star 수
                 제공(GitHub API)
               </td>
+            </tr>
+            <tr>
+              <th scope="row">Slack Technologies, LLC</th>
+              <td>문의·제안 알림의 수신과 보관(Slack)</td>
             </tr>
           </tbody>
         </table>
@@ -273,13 +277,22 @@
                 >에 따라 삭제
               </td>
             </tr>
+            <tr>
+              <th scope="row">
+                Slack Technologies, LLC (<a href="mailto:privacy@slack.com">privacy@slack.com</a>)
+              </th>
+              <td>미국</td>
+              <td>2번 표의 문의·제안 항목 중 문의 유형과 문의 내용. 이메일 주소는 보내지 않음</td>
+              <td>문의가 Google Forms에 저장된 직후 Google Apps Script가 Slack으로 전송</td>
+              <td>문의 확인과 응대, 전송일부터 1년</td>
+            </tr>
           </tbody>
         </table>
       </div>
       <p>
         Google Analytics로의 이전은 8번의 방법으로 거부할 수 있고, 거부해도 홈페이지와 확장
-        프로그램 이용에는 지장이 없습니다. Google Forms로의 이전은 문의하기를 쓰지 않으면
-        일어나지 않습니다. GitHub의 처리는 홈페이지를 보내고 새 버전을 알리는 데 꼭 필요해서
+        프로그램 이용에는 지장이 없습니다. Google Forms와 Slack으로의 이전은 문의하기를 쓰지
+        않으면 일어나지 않습니다. GitHub의 처리는 홈페이지를 보내고 새 버전을 알리는 데 꼭 필요해서
         거부할 수 없으며, 원하지 않으면 이용을 멈추면 됩니다.
       </p>
 
@@ -433,10 +446,15 @@
 
       <h2 id="p13">13. 처리방침의 변경</h2>
       <p>
-        이 방침은 2026년 12월 7일부터 적용됩니다. 내용이 바뀌면 바뀐 날짜와 이전 내용을 이
+        이 방침은 2026년 12월 15일부터 적용됩니다. 내용이 바뀌면 바뀐 날짜와 이전 내용을 이
         페이지에서 함께 알립니다.
       </p>
       <ul>
+        <li>
+          2026년 12월 15일: 6번과 7번에 문의 유형과 문의 내용을 Slack으로 보내 확인하는 Slack
+          Technologies, LLC를, 3번과 4번에 그 알림의 보유 기간과 파기를 더함. 이전에는 문의가 Google
+          Forms에만 저장되었음
+        </li>
         <li>
           2026년 12월 7일: 1번, 2번, 6번, 7번에 홈페이지가 GitHub에서 Star 수를 받아 보이는
           내용을, 8번에 그 값을 담는 브라우저 저장 공간 <code>linkhu-stars</code>를 더함. 이전에는
