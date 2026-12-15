@@ -459,6 +459,59 @@
       });
   }
 
+  const REPOSITORY_API_URL = "https://api.github.com/repos/kangkyunghyun/LinKHU";
+  // 릴리스 목록과 같은 이유로 탭 세션마다 한 번만 부른다(스펙 5-3).
+  const STARS_CACHE_KEY = "linkhu-stars";
+
+  // 응답은 신뢰 경계 밖이다. 0 이상의 정수만 숫자로 보고, 나머지는 숫자를 숨긴다.
+  function readStarCount(value) {
+    const count = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+    return Number.isInteger(count) && count >= 0 ? count : null;
+  }
+
+  // 받기 전과 실패했을 때는 마크만 남는다. 숫자는 화면 읽기 프로그램 이름에도 넣는다.
+  function initializeGitHubStars(documentObject, fetchFunction, storage) {
+    const count = documentObject.querySelector("[data-github-stars]");
+    const label = documentObject.querySelector("[data-github-label]");
+    if (!count || !label) return Promise.resolve();
+
+    function render(stars) {
+      count.textContent = String(stars);
+      count.hidden = false;
+      label.textContent = `GitHub 저장소, Star ${stars}개(새 창)`;
+    }
+
+    let cached = null;
+    try {
+      cached = readStarCount(storage?.getItem(STARS_CACHE_KEY));
+    } catch {
+      // 저장소 차단 환경. 캐시 없이 조회한다.
+    }
+    if (cached !== null) {
+      render(cached);
+      return Promise.resolve();
+    }
+
+    return fetchFunction(REPOSITORY_API_URL, {
+      headers: { Accept: "application/vnd.github+json" },
+    })
+      .then((response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return response.json();
+      })
+      .then((repository) => {
+        const stars = readStarCount(repository?.stargazers_count);
+        if (stars === null) return;
+        render(stars);
+        try {
+          storage?.setItem(STARS_CACHE_KEY, String(stars));
+        } catch {
+          // 캐시는 없어도 된다.
+        }
+      })
+      .catch(() => {});
+  }
+
   function createFeedbackSubmission(message, email, type, config = FEEDBACK_CONFIG) {
     const body = new URLSearchParams({ [config.messageEntry]: message });
     if (email && config.emailEntry) {
@@ -612,6 +665,7 @@
       isMobileUserAgent,
       normalizeSearchText,
       parseReleaseBody,
+      readStarCount,
       scoreService,
       searchServices,
       stripInternalSection,
@@ -630,6 +684,11 @@
       sessionStorage = null;
     }
     initializeLandingReleases(
+      globalScope.document,
+      globalScope.fetch.bind(globalScope),
+      sessionStorage,
+    );
+    initializeGitHubStars(
       globalScope.document,
       globalScope.fetch.bind(globalScope),
       sessionStorage,

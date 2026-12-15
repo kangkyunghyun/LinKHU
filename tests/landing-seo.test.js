@@ -20,7 +20,10 @@ test("landing head carries one canonical and the sharing metadata", () => {
   assert.equal(attribute(landing, /property="og:site_name" content="([^"]+)"/), "LinKHU");
   assert.equal(attribute(landing, /property="og:locale" content="([^"]+)"/), "ko_KR");
   assert.equal(attribute(landing, /name="twitter:card" content="([^"]+)"/), "summary_large_image");
-  assert.equal(count(landing, /name="naver-site-verification"/g), 1);
+  assert.deepEqual(
+    [...landing.matchAll(/name="naver-site-verification" content="([^"]+)"/g)].map((match) => match[1]),
+    ["cbc0685f28b9ef611300941b61e511917fa51058"],
+  );
 
   const image = attribute(landing, /property="og:image" content="([^"]+)"/);
   assert.ok(image.startsWith(SITE), "공유 이미지는 절대 주소여야 한다");

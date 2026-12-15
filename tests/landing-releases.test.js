@@ -142,7 +142,7 @@ function runLandingScript({ releases, fetchReleases }) {
         createTextNode: (text) => new FakeTextNode(text),
       },
       fetch: (url) => {
-        if (!String(url).includes("api.github.com")) return new Promise(() => {});
+        if (new URL(String(url)).hostname !== "api.github.com") return new Promise(() => {});
         if (fetchReleases) return fetchReleases();
         return Promise.resolve({ ok: true, json: () => Promise.resolve(releases) });
       },
