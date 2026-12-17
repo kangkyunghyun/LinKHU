@@ -1,6 +1,6 @@
 # Supported Services
 
-LinKHU는 `src/data.js`의 `MASTER_SITE_LIST`를 기준으로 총 257개 서비스를 지원한다.
+LinKHU는 `src/data.js`의 `MASTER_SITE_LIST`를 기준으로 총 258개 서비스를 지원한다.
 
 ## 학사·포털 (20개)
 
@@ -85,7 +85,7 @@ LinKHU는 `src/data.js`의 `MASTER_SITE_LIST`를 기준으로 총 257개 서비�
 - 차세대디스플레이 혁신융합대학
 - GC 서머 프로그램
 
-## 캠퍼스·문화 (25개)
+## 캠퍼스·문화 (26개)
 
 - 도서관
 - 지구사회봉사단
@@ -111,6 +111,7 @@ LinKHU는 `src/data.js`의 `MASTER_SITE_LIST`를 기준으로 총 257개 서비�
 - 도서관 길잡이
 - 전자책도서관
 - 출판문화원
+- 총학생회(서울)
 - 일반대학원 총학생회(국제)
 
 ## 대학·행정 (26개)

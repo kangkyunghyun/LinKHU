@@ -102,6 +102,7 @@ const LinKHUShared = {
     sportscoach: "스포츠지도",
     culinary: "조리&푸드",
     culturetourism: "문화관광",
+    "student-council-seoul": "총학생회",
   },
 
   // 어느 의미 단위에서 꺾어도 한 줄이 6자를 넘는 이름이다. 12자 이하라 글자 사이
