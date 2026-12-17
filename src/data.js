@@ -637,6 +637,13 @@ const MASTER_SITE_LIST = [
     category: "캠퍼스·문화",
   },
   {
+    id: "student-council-seoul",
+    name: "총학생회(서울)",
+    url: "https://mate-dec4e.web.app/",
+    imgSrc: "images/common/student-council-seoul.png",
+    category: "캠퍼스·문화",
+  },
+  {
     id: "gsa",
     name: "일반대학원 총학생회(국제)",
     url: "http://gsa.khu.ac.kr/",

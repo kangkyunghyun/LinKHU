@@ -25,7 +25,7 @@ Visit the [homepage](https://linkhu.nageunelab.com/) for a quick overview of the
 
 ### 🏫 Supported Services
 
-257 services are supported — grouped by topic (academics, campus life, scholarships and careers, learning, campus culture, administration) plus colleges, graduate schools, and departments/majors — and you can pick just the ones you need from the options page.
+258 services are supported — grouped by topic (academics, campus life, scholarships and careers, learning, campus culture, administration) plus colleges, graduate schools, and departments/majors — and you can pick just the ones you need from the options page.
 See the full list in [Supported Services](./docs/supported-services.md).
 
 ### 🔎 Popup Search

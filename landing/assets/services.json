@@ -623,6 +623,13 @@
     "imgSrc": "images/common/khupress.png"
   },
   {
+    "id": "student-council-seoul",
+    "name": "총학생회(서울)",
+    "url": "https://mate-dec4e.web.app/",
+    "category": "캠퍼스·문화",
+    "imgSrc": "images/common/student-council-seoul.png"
+  },
+  {
     "id": "gsa",
     "name": "일반대학원 총학생회(국제)",
     "url": "http://gsa.khu.ac.kr/",
