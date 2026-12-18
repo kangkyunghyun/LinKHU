@@ -6,7 +6,7 @@
 #   1. Node.js 22와 GitHub CLI(gh)를 설치한다
 #   2. 이 저장소를 ~/Library/Application Support/linkhu-link-check/LinKHU 에 받는다
 #   3. 이 저장소의 Issues 읽기·쓰기만 가진 fine-grained 토큰을 같은 폴더의 token 파일에 권한 600으로 둔다
-#   4. bash scripts/link-check-daily.sh install 로 매일 04:17 실행을 등록한다
+#   4. bash scripts/link-check-daily.sh install 로 매일 10:17 실행을 등록한다
 #   수동 실행: launchctl kickstart "gui/$(id -u)/com.local.linkhu-link-check"
 #   로그: ~/Library/Logs/linkhu-link-check.log
 set -eo pipefail
@@ -30,7 +30,7 @@ case "${1:-}" in
   <key>EnvironmentVariables</key>
   <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/bin:/bin</string></dict>
   <key>StartCalendarInterval</key>
-  <dict><key>Hour</key><integer>4</integer><key>Minute</key><integer>17</integer></dict>
+  <dict><key>Hour</key><integer>10</integer><key>Minute</key><integer>17</integer></dict>
   <key>StandardOutPath</key><string>$log</string>
   <key>StandardErrorPath</key><string>$log</string>
 </dict>
