@@ -3,6 +3,11 @@ const { setTimeout: delay } = require("node:timers/promises");
 const { loadSiteList } = require("./validate-data");
 
 const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+const KST_OFFSET_MS = 9 * 60 * 60 * 1000;
+
+function kstDate(now = new Date()) {
+  return new Date(now.getTime() + KST_OFFSET_MS).toISOString().slice(0, 10);
+}
 
 // HTTP 오류 전부를 장애로 보지 않는다. 로그인과 봇 차단 응답은 점검 대상에서 뺀다.
 function classifyResult({ status, error }) {
@@ -70,7 +75,7 @@ function createReport(results, { review, observing }) {
     ["수정 검토 대상(하루 넘게 실패)", review],
     ["관찰 중(오늘 처음 실패)", observing],
   ]) {
-    lines.push(`### ${heading}`, "", "날짜는 UTC 기준", "");
+    lines.push(`### ${heading}`, "", "날짜는 한국 시각(KST) 기준", "");
     if (entries.length) {
       lines.push("| id | 이름 | 주소 | 사유 | 최초 발견일 | 지속 일수 |", "| --- | --- | --- | --- | --- | --- |");
       entries.forEach(({ id, name, url, reason, firstFailed, days }) => {
@@ -129,7 +134,7 @@ async function main() {
     options[flag] = args[index + 1];
   }
   const previousState = loadState(options["--state"]);
-  const today = new Date().toISOString().slice(0, 10);
+  const today = kstDate();
   const results = await checkSites(loadSiteList());
   const assessment = updateState(results, previousState, today);
   const report = createReport(results, assessment);
@@ -146,4 +151,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { classifyResult, createReport, checkSites, updateState, loadState, failureDays };
+module.exports = { classifyResult, createReport, checkSites, updateState, loadState, failureDays, kstDate };

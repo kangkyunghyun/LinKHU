@@ -3,7 +3,7 @@ const test = require("node:test");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { classifyResult, createReport, checkSites, updateState, loadState, failureDays } = require("../scripts/check-links");
+const { classifyResult, createReport, checkSites, updateState, loadState, failureDays, kstDate } = require("../scripts/check-links");
 
 for (const status of [404, 410, 500, 502, 503, 599]) {
   test(`HTTP ${status}는 접속 실패다`, () => {
@@ -92,19 +92,19 @@ test("첫 실패는 관찰 중으로 기록하고 입력 상태를 바꾸지 않
   assert.deepEqual(previous, { recovered: "2026-11-01" });
 });
 
-test("다음 UTC 날짜에도 실패하면 최초 발견일을 유지하고 지속 2일로 분류한다", () => {
+test("다음 한국 시각(KST) 날짜에도 실패하면 최초 발견일을 유지하고 지속 2일로 분류한다", () => {
   const result = updateState([{ id: "bad", reason: "HTTP 404" }], { bad: "2026-11-03" }, "2026-11-04");
   assert.deepEqual(result.state, { bad: "2026-11-03" });
   assert.equal(result.review[0].days, 2);
   assert.equal(result.observing.length, 0);
   const report = createReport([{ id: "bad", reason: "HTTP 404" }], result);
   assert.match(report, /수정 검토 대상 1곳, 관찰 중 0곳/);
-  assert.match(report, /날짜는 UTC 기준/);
+  assert.match(report, /날짜는 한국 시각\(KST\) 기준/);
   assert.match(report, /최초 발견일 \| 지속 일수/);
   assert.match(report, /2026-11-03 \| 2일/);
 });
 
-test("같은 UTC 날짜에 두 번 실패해도 관찰 중이고 다음 날부터 수정 검토 대상이다", () => {
+test("같은 한국 시각(KST) 날짜에 두 번 실패해도 관찰 중이고 다음 날부터 수정 검토 대상이다", () => {
   const results = [{ id: "bad", reason: "HTTP 500" }];
   const first = updateState(results, {}, "2026-11-04");
   const second = updateState(results, first.state, "2026-11-04");
@@ -131,12 +131,48 @@ test("복구와 삭제된 서비스는 상태에서 빠지고 다시 실패하�
   assert.equal(failedAgain.observing[0].days, 1);
 });
 
-test("UTC 지속 일수는 첫날과 월말, 연말, 윤년 경계를 포함한다", () => {
+test("지속 일수는 첫날과 월말, 연말, 윤년 경계를 포함한다", () => {
   assert.equal(failureDays("2026-11-04", "2026-11-04"), 1);
   assert.equal(failureDays("2026-11-03", "2026-11-04"), 2);
   assert.equal(failureDays("2026-10-31", "2026-11-02"), 3);
   assert.equal(failureDays("2025-12-31", "2026-01-01"), 2);
   assert.equal(failureDays("2024-02-28", "2024-03-01"), 3);
+});
+
+test("09:00 KST(00:00 UTC) 전후 실행과 시계 오차에도 KST 날짜와 지속 일수가 흔들리지 않는다", () => {
+  // 2026-12-18 08:59:58 KST = 2026-12-17T23:59:58Z, 09:00:02 KST = 2026-12-18T00:00:02Z
+  assert.equal(kstDate(new Date("2026-12-17T23:59:58Z")), "2026-12-18");
+  assert.equal(kstDate(new Date("2026-12-18T00:00:02Z")), "2026-12-18");
+  // KST 자정 경계 (23:59:59 KST vs 00:00:00 KST)
+  assert.equal(kstDate(new Date("2026-12-18T14:59:59Z")), "2026-12-18");
+  assert.equal(kstDate(new Date("2026-12-18T15:00:00Z")), "2026-12-19");
+  // 연말·윤년 경계
+  assert.equal(kstDate(new Date("2025-12-31T15:00:00Z")), "2026-01-01");
+  assert.equal(kstDate(new Date("2024-02-28T15:00:00Z")), "2024-02-29");
+
+  const failed = [{ id: "portal", reason: "시간 초과 (20초)" }];
+
+  // 같은 날 08:59:58 KST -> 09:00:02 KST 재실행은 관찰 중(1일)을 유지한다
+  const sameDayEarly = updateState(failed, {}, kstDate(new Date("2026-12-17T23:59:58Z")));
+  const sameDayLate = updateState(failed, sameDayEarly.state, kstDate(new Date("2026-12-18T00:00:02Z")));
+  assert.equal(sameDayLate.review.length, 0);
+  assert.equal(sameDayLate.observing.length, 1);
+  assert.equal(sameDayLate.observing[0].firstFailed, "2026-12-18");
+  assert.equal(sameDayLate.observing[0].days, 1);
+
+  // 전날 09:00:02 KST -> 다음 날 08:59:59 KST 실행도 2일 연속 실패(수정 검토 대상)로 판정한다
+  const day1Late = updateState(failed, {}, kstDate(new Date("2026-12-18T00:00:02Z")));
+  const day2Early = updateState(failed, day1Late.state, kstDate(new Date("2026-12-18T23:59:59Z")));
+  assert.equal(day2Early.review.length, 1);
+  assert.equal(day2Early.review[0].firstFailed, "2026-12-18");
+  assert.equal(day2Early.review[0].days, 2);
+
+  // 전날 08:59:59 KST -> 다음 날 09:00:02 KST 실행도 3일로 튀지 않고 정확히 2일로 판정한다
+  const day1Early = updateState(failed, {}, kstDate(new Date("2026-12-17T23:59:59Z")));
+  const day2Late = updateState(failed, day1Early.state, kstDate(new Date("2026-12-19T00:00:02Z")));
+  assert.equal(day2Late.review.length, 1);
+  assert.equal(day2Late.review[0].firstFailed, "2026-12-18");
+  assert.equal(day2Late.review[0].days, 2);
 });
 
 test("상태 파일이 없거나 깨졌으면 빈 상태로 시작한다", (t) => {

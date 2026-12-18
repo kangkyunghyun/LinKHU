@@ -84,7 +84,7 @@ npm run build   # 테스트 + 데이터 검증 + 패키징을 한 번에 실행
 ```
 
 개별 스크립트는 [package.json](./package.json)의 `scripts`를, 작업 규칙은 [AGENTS.md](./AGENTS.md)를 참고하세요.
-지원 서비스 접속 검사는 매일 한국 시각 10:17에 실행하며, 첫 실패는 관찰하고, 최초 발견일의 다음 UTC 날짜에도 실패한 서비스(지속 2일 이상)만 이슈 하나로 알립니다. 해외 망에서는 교내 사이트 일부가 접속을 막으므로 GitHub 러너가 아니라 국내 서버에서 실행하고, 이전 실패 상태도 그 서버에 둡니다. 서버 설정은 [scripts/link-check-daily.sh](scripts/link-check-daily.sh) 머리말에 있습니다.
+지원 서비스 접속 검사는 매일 한국 시각 09:00에 실행하며, 첫 실패는 관찰하고, 최초 발견일의 다음 한국 시각(KST) 날짜에도 실패한 서비스(지속 2일 이상)만 이슈 하나로 알립니다. 해외 망에서는 교내 사이트 일부가 접속을 막으므로 GitHub 러너가 아니라 국내 서버에서 실행하고, 이전 실패 상태도 그 서버에 둡니다. 서버 설정은 [scripts/link-check-daily.sh](scripts/link-check-daily.sh) 머리말에 있습니다.
 릴리스와 스토어 배포 절차는 스펙 [§7-5 릴리스](docs/spec/7-5-RELEASE.md)와 [§7-6 스토어 제출](docs/spec/7-6-STORE.md)에 있습니다.
 
 ## 📁 프로젝트 구조
