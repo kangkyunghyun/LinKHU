@@ -54,8 +54,10 @@ function run(work) {
   notice.textContent = "처리하고 있어요.";
   // Invalidate delayed responses, including image decoding, on logout.
   const check = () => { if (current !== session) throw new Error(); };
+  let retryMail = false;
   async function request(path = "", body) {
     check();
+    retryMail = path.includes("/retry/");
     const response = await api("admin" + path, body, current.token);
     const data = response.status === 204 ? null
       : path.endsWith("/image") ? await response.blob() : await response.json();
@@ -74,6 +76,7 @@ function run(work) {
       409: "신청 상태가 바뀌었거나 재시도할 수 없어요. 목록을 새로고침해 주세요.",
       415: "게시용 이미지를 만들 수 없어요. 원본 형식과 크기를 확인해 주세요.",
       404: "신청을 찾을 수 없어요. 목록을 새로고침해 주세요.",
+      503: retryMail ? "메일을 다시 요청할 수 없어요. 발송 활성화 여부와 API 키, 발신 주소를 확인해 주세요." : null,
     };
     notice.textContent = errors[error] || "처리 결과를 확인할 수 없어요. 새로고침한 뒤 상태를 확인해 주세요.";
     notice.focus();
@@ -119,17 +122,25 @@ function display(entry) {
   }
   get("review").hidden = entry.state !== "received";
   get("withdraw").hidden = !["approved", "live"].includes(entry.state);
-  approve.hidden = reject.hidden = entry.state !== "reviewing";
+  const today = date();
+  const last = date(entry.expires - 86400000);
+  reject.hidden = entry.state !== "reviewing";
+  approve.hidden = reject.hidden || today > last;
+  get("expired").hidden = reject.hidden || today <= last;
   approve.querySelector("button").disabled = true;
-  const { start, end } = approve.elements;
-  start.min = end.min = date();
-  start.max = end.max = date(entry.expires - 86400000);
-  start.value = entry.start >= date() ? entry.start : date();
-  end.value = entry.end >= start.value ? entry.end : start.value;
-  get("range").textContent = `오늘부터 ${end.max}까지 게시할 수 있어요(한국 시간).`;
+  if (!approve.hidden) {
+    const { start, end } = approve.elements;
+    start.min = today;
+    start.max = end.max = last;
+    start.value = entry.start >= today ? entry.start : today;
+    end.min = start.value;
+    end.value = entry.end >= start.value ? entry.end : start.value;
+    get("range").textContent = `오늘부터 ${last}까지 게시할 수 있어요(한국 시간).`;
+  }
   for (const item of entry.mail) {
     const line = document.createElement("p");
-    line.textContent = `${states[item.event]} 안내 / ${mailStates[item.state]} / ${item.attempts}회`;
+    const result = item.state === "failed" && !item.attempts ? "미발송, 발송 설정을 확인해 주세요" : mailStates[item.state];
+    line.textContent = `${states[item.event]} 안내 / ${result} / ${item.attempts}회`;
     if (item.retry) {
       const button = document.createElement("button");
       button.className = "secondary";
@@ -162,7 +173,7 @@ async function openEntry(id, request, check) {
     if (original.naturalWidth !== original.naturalHeight * 4 || original.naturalWidth > 4096) throw new Error();
     original.alt = entry.title;
     original.hidden = false;
-    approve.querySelector("button").disabled = false;
+    approve.querySelector("button").disabled = approve.hidden;
   } catch (error) {
     check();
     if (error === 401) throw error;
@@ -218,6 +229,13 @@ get("withdraw").onclick = () => {
 approve.elements.start.oninput = () => { approve.elements.end.min = approve.elements.start.value || date(); };
 approve.onsubmit = (event) => {
   event.preventDefault();
+  if (approve.hidden || approve.querySelector("button").disabled) return;
+  if (date() > approve.elements.end.max) {
+    approve.hidden = true;
+    approve.querySelector("button").disabled = true;
+    get("expired").hidden = false;
+    return;
+  }
   if (confirm("표시된 기간에 게시하고 신청자에게 승인 메일을 보낼까요?")) change("approve", new FormData(approve));
 };
 reject.elements.reason.oninput = () => reject.elements.reason.setCustomValidity("");

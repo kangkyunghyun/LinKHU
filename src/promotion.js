@@ -59,6 +59,7 @@
 
   async function show() {
     const box = document.getElementById("promotion");
+    if (box.dataset.enabled !== "true") return;
     const link = document.getElementById("promotion-link");
     const toggle = document.getElementById("promotion-toggle");
     const dismiss = document.getElementById("promotion-dismiss");

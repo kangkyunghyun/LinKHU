@@ -114,7 +114,7 @@ test("carousel skips broken images and never follows a swipe as a link click", a
     start: "2000-01-01", end: "2099-12-31",
   }));
   const el = () => Object.assign(new EventTarget(), { hidden: true });
-  const box = Object.assign(el(), { matches: () => false });
+  const box = Object.assign(el(), { dataset: { enabled: "true" }, matches: () => false });
   const link = Object.assign(el(), {
     replaceChildren(img) { this.firstElementChild = img; },
     setPointerCapture() {},
@@ -353,6 +353,11 @@ test("failed decision and lost receipt response survive retry races with stable 
   assert.equal((await call(path + "/reject", "일정 중복")).status, 204);
   assert.equal((await detail()).state, "rejected");
   assert.equal((await detail()).mail.find((m) => m.event === "rejected").state, "failed");
+  const before = db.prepare("SELECT * FROM notifications WHERE event='rejected'").get();
+  env.PROMOTIONS_ENABLED = "false";
+  assert.equal((await call(path + "/retry/rejected", "")).status, 503);
+  assert.deepEqual(db.prepare("SELECT * FROM notifications WHERE event='rejected'").get(), before);
+  env.PROMOTIONS_ENABLED = "true";
   remote.mockImplementationOnce(() => new Response(null, { status: 502 }));
   assert.equal((await call(path + "/retry/rejected", "")).status, 204);
   db.exec("UPDATE notifications SET first_attempt=0 WHERE event='rejected'");
@@ -392,12 +397,13 @@ test("approval serves a public projection to the real popup, withdrawal removes 
   assert.equal(status.end, today(29));
 
   const el = () => Object.assign(new EventTarget(), { hidden: true });
+  const box = Object.assign(el(), { dataset: { enabled: "true" } });
   const link = Object.assign(el(), { replaceChildren(img) { this.img = img; } });
   const requests = [];
   const context = {
     module: {}, URL, AbortSignal, clearTimeout() {}, setTimeout() {},
     chrome: { storage: { local: { get: async () => ({}) } } },
-    document: Object.assign(el(), { getElementById: (key) => key === "promotion-link" ? link : el() }),
+    document: Object.assign(el(), { getElementById: (key) => key === "promotion-link" ? link : key === "promotion" ? box : el() }),
     matchMedia: () => Object.assign(el(), { matches: true }),
     Image: class { naturalWidth = 1088; naturalHeight = 272; async decode() {} },
     fetch: async (url) => {
@@ -476,4 +482,148 @@ test("private Pages views do not persist credentials, render user HTML or enable
   const policy = fs.readFileSync(path.join(__dirname, "../landing/privacy/index.html"), "utf8");
   assert.match(policy, /Resend/);
   assert.match(policy, /발송일부터 30일간/);
+});
+
+test("default popup keeps the application link but never starts either banner feed", async () => {
+  const html = fs.readFileSync(path.join(__dirname, "../src/popup.html"), "utf8");
+  assert.match(html, /id="promotion" data-enabled="false"[^>]* hidden/);
+  assert.match(html, /id="promote-link" href="https:\/\/linkhu\.nageunelab\.com\/promote\/"/);
+  const calls = [];
+  for (const enabled of [undefined, "false"]) {
+    const context = {
+      module: {}, AbortSignal,
+      document: { getElementById: () => ({ dataset: { enabled } }) },
+      chrome: { storage: { local: { get: async () => ({}) } } },
+      fetch: async (url) => { calls.push(url); return Response.json([]); },
+      setTimeout() {},
+    };
+    require("node:vm").runInNewContext(fs.readFileSync(require.resolve("../src/promotion"), "utf8"), context);
+    await context.module.exports.show();
+  }
+  assert.deepEqual(calls, []);
+});
+
+test("disabled or incomplete mail settings consume no attempts and allow recovery a day later", async (t) => {
+  const { env, db, call, remote } = await fixture(t);
+  const { MAIL_FROM, RESEND_API_KEY } = env;
+  delete env.RESEND_API_KEY;
+  const { id } = await (await send(application(), env)).json();
+  const path = "admin/" + id;
+  const retry = (event) => call(path + "/retry/" + event, "");
+  assert.equal((await retry("received")).status, 503);
+  env.RESEND_API_KEY = RESEND_API_KEY;
+  env.PROMOTIONS_ENABLED = "false";
+  await call(path + "/review", "");
+  assert.equal((await call(path + "/approve", approval())).status, 204);
+  assert.equal((await retry("approved")).status, 503);
+  env.PROMOTIONS_ENABLED = "true";
+  env.MAIL_FROM = "LinKHU <test@example.org>";
+  assert.equal((await retry("approved")).status, 503);
+  assert.equal(remote.callCount(), 0);
+  const rows = db.prepare("SELECT * FROM notifications").all();
+  assert.equal(rows.length, 2);
+  for (const row of rows) {
+    assert.equal(row.state, "failed");
+    assert.equal(row.attempts, 0);
+    assert.equal(row.first_attempt, null);
+    assert.equal(row.last_attempt, null);
+  }
+  const recovered = Date.now() + day;
+  t.mock.method(Date, "now", () => recovered);
+  env.MAIL_FROM = MAIL_FROM;
+  for (const event of ["received", "approved"]) {
+    assert.equal((await retry(event)).status, 204);
+    assert.equal((await retry(event)).status, 409);
+  }
+  assert.equal(remote.callCount(), 2);
+  for (const row of db.prepare("SELECT * FROM notifications").all()) {
+    assert.equal(row.attempts, 1);
+    assert.equal(row.first_attempt, recovered);
+    assert.equal(row.state, "accepted");
+  }
+});
+
+test("withdrawal rechecks the KST day in SQL when the worker still sees the previous day", async (t) => {
+  const { env, db, call, mail } = await fixture(t);
+  const previous = Date.now() - day;
+  t.mock.method(Date, "now", () => previous);
+  const { id } = await (await send(application(), env)).json();
+  const path = "admin/" + id;
+  await call(path + "/review", "");
+  assert.equal((await call(path + "/approve", approval(today(), today()))).status, 204);
+  assert.equal((await (await call(path)).json()).state, "live");
+  assert.equal((await call(path + "/withdraw", "")).status, 409);
+  assert.equal(db.prepare("SELECT state FROM applications").get().state, "approved");
+  assert.equal(mail.length, 2);
+});
+
+function pageScript(page) {
+  return fs.readFileSync(path.join(__dirname, "../landing/promote", page, page + ".js"), "utf8")
+    .replace(/^import .*;\n/, "");
+}
+
+test("last KST date blocks approval after decoding and preserves rejection, future starts limit the end", async () => {
+  const button = {};
+  const start = {};
+  const end = {};
+  const elements = {
+    approve: { elements: { start, end }, querySelector: () => button, querySelectorAll: () => [], reset() {} },
+    reject: { elements: { reason: { setCustomValidity() {} } }, reset() {} },
+    original: { naturalWidth: 1088, naturalHeight: 272, removeAttribute() {}, async decode() {} },
+    filter: { add() {} },
+  };
+  const get = (id) => elements[id] ??= { replaceChildren() {}, append() {} };
+  const context = {
+    states: {}, get, URL,
+    document: { createElement: () => ({}) }, window: new EventTarget(),
+    confirm() { assert.fail("approval must not be submitted"); },
+  };
+  require("node:vm").runInNewContext(pageScript("admin"), context);
+  const entry = { id: "entry", state: "reviewing", start: today(4), end: today(5), expires: Date.now() + 30 * day, mail: [] };
+  const request = async (path) => path.endsWith("/image") ? new Blob(["image"], { type: "image/png" }) : entry;
+  await context.openEntry("entry", request, () => {});
+  assert.equal(end.min, today(4));
+  assert.equal(button.disabled, false);
+  end.max = today(-1);
+  elements.approve.onsubmit({ preventDefault() {} });
+  assert.equal(elements.expired.hidden, false);
+  assert.equal(button.disabled, true);
+  entry.expires = Date.parse(today() + "T23:59:59+09:00");
+  await context.openEntry("entry", request, () => {});
+  assert.equal(elements.expired.hidden, false);
+  assert.equal(elements.approve.hidden, true);
+  assert.equal(button.disabled, true);
+  assert.equal(elements.reject.hidden, false);
+  elements.approve.onsubmit({ preventDefault() {} });
+});
+
+test("leaving status removes details and ignores delayed success or failure on restoration", async () => {
+  for (const timing of ["loaded", "delayed", "failed"]) {
+    const fields = { detail: { hidden: true, replaceChildren() { this.cleared = true; } }, notice: {} };
+    const window = new EventTarget();
+    const pending = Promise.withResolvers();
+    const context = {
+      window, get: (id) => fields[id] ??= {}, states: { live: "게시 중" },
+      location: { hash: "#" + "a".repeat(64), pathname: "/promote/status/" }, history: { replaceState() {} },
+      api: async () => ({ json: () => pending.promise }),
+    };
+    require("node:vm").runInNewContext(pageScript("status"), context);
+    const entry = { state: "live", receipt: "receipt", start: today(), end: today(2) };
+    if (timing === "loaded") {
+      pending.resolve(entry);
+      await new Promise(setImmediate);
+      assert.equal(fields.detail.hidden, false);
+      assert.equal(fields.description.textContent, `게시 기간 ${entry.start} ~ ${entry.end} (한국 시간)`);
+    }
+    window.dispatchEvent(new Event("pagehide"));
+    const notice = fields.notice.textContent;
+    assert.match(notice, /안내 메일의 링크를 다시 열어/);
+    if (timing === "failed") pending.reject(503);
+    else pending.resolve(entry);
+    await new Promise(setImmediate);
+    assert.equal(fields.detail.cleared, true);
+    assert.equal(fields.detail.hidden, true);
+    assert.equal(fields.notice.textContent, notice);
+    if (timing !== "loaded") assert.equal(fields.receipt, undefined);
+  }
 });

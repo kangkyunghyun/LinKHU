@@ -146,6 +146,13 @@ const retryWindow = 23 * 3600000; // Resend keeps the idempotency key for 24 hou
 
 // An expired lease also covers a crash after Resend accepted a request.
 async function notify(env, row, event, retry = false) {
+  if (env.PROMOTIONS_ENABLED !== "true" || typeof env.RESEND_API_KEY !== "string"
+    || !/^[!-~]+$/.test(env.RESEND_API_KEY) || typeof env.MAIL_FROM !== "string" || !mailAddress.test(env.MAIL_FROM)) {
+    // No provider request. Preserve previous attempts and the entire retry window for unsent mail.
+    if (!retry) await env.DB.prepare(`UPDATE notifications SET state='failed'
+      WHERE application=? AND event=? AND state='pending'`).bind(row.id, event).run();
+    return 503;
+  }
   const now = Date.now();
   const claim = await env.DB.prepare(`UPDATE notifications SET state='sending', attempts=attempts+1,
     first_attempt=coalesce(first_attempt, ?), last_attempt=?
@@ -156,33 +163,29 @@ async function notify(env, row, event, retry = false) {
       AND (event='received' OR event=applications.state)) RETURNING attempts`)
     .bind(now, now, row.id, event, now - retryWindow, Number(retry), Number(retry),
       now - lease, now - lease, now).first();
-  if (!claim) return false;
+  if (!claim) return 409;
   let state = "unknown";
   let providerId = null;
   try {
-    if (env.PROMOTIONS_ENABLED !== "true" || !env.RESEND_API_KEY || !mailAddress.test(env.MAIL_FROM || "")) {
-      state = "failed";
-    } else {
-      const response = await fetch("https://api.resend.com/emails", {
-        method: "POST", redirect: "error", signal: AbortSignal.timeout(10000),
-        headers: {
-          Authorization: `Bearer ${env.RESEND_API_KEY}`, "Content-Type": "application/json",
-          "Idempotency-Key": `promotion/${row.id}/${event}`,
-        },
-        body: JSON.stringify({
-          from: env.MAIL_FROM, to: [row.email], subject: `[LinKHU] 홍보 신청 ${labels[event]} 안내`,
-          text: message(row, event),
-        }),
-      });
-      if (response.ok) {
-        const { id } = await response.json();
-        if (typeof id === "string" && id) {
-          providerId = id;
-          state = "accepted";
-        }
-      } else if (response.status < 500 && ![408, 409].includes(response.status)) {
-        state = "failed";
+    const response = await fetch("https://api.resend.com/emails", {
+      method: "POST", redirect: "error", signal: AbortSignal.timeout(10000),
+      headers: {
+        Authorization: `Bearer ${env.RESEND_API_KEY}`, "Content-Type": "application/json",
+        "Idempotency-Key": `promotion/${row.id}/${event}`,
+      },
+      body: JSON.stringify({
+        from: env.MAIL_FROM, to: [row.email], subject: `[LinKHU] 홍보 신청 ${labels[event]} 안내`,
+        text: message(row, event),
+      }),
+    });
+    if (response.ok) {
+      const { id } = await response.json();
+      if (typeof id === "string" && id) {
+        providerId = id;
+        state = "accepted";
       }
+    } else if (response.status < 500 && ![408, 409].includes(response.status)) {
+      state = "failed";
     }
   } catch {
     // No response is not evidence of a failed submission. Never log the payload.
@@ -190,7 +193,7 @@ async function notify(env, row, event, retry = false) {
   await env.DB.prepare(`UPDATE notifications SET state=?, provider_id=?
     WHERE application=? AND event=? AND attempts=? AND state='sending'`)
     .bind(state, providerId, row.id, event, claim.attempts).run();
-  return true;
+  return 204;
 }
 
 async function apply(request, env) {
@@ -337,7 +340,7 @@ async function admin(request, env, match) {
     const image = await env.APPLICATIONS.get(id, "arrayBuffer");
     return image ? new Response(image, { headers: { ...headers, "Content-Type": row.mime } }) : reply(404);
   }
-  if (retry) return reply(await notify(env, row, retry, true) ? 204 : 409);
+  if (retry) return reply(await notify(env, row, retry, true));
 
   const next = { review: "reviewing", approve: "approved", reject: "rejected", withdraw: "withdrawn" }[action];
   const expected = action === "review" ? "received" : action === "withdraw" ? "approved" : "reviewing";
@@ -363,7 +366,8 @@ async function admin(request, env, match) {
     row.reason = reason;
   }
   const changed = await db.prepare(`UPDATE applications SET state=?, approved_start=?, approved_end=?,
-    reason=?, public_id=?, publication=? WHERE id=? AND state=? AND expires>? RETURNING id`)
+    reason=?, public_id=?, publication=? WHERE id=? AND state=? AND expires>?
+    AND (state!='approved' OR approved_end>=date('now', '+9 hours')) RETURNING id`)
     .bind(next, row.approved_start, row.approved_end, row.reason, publicId, image, id, expected, Date.now()).first();
   if (!changed) return reply(409);
   if (next !== "reviewing") await notify(env, row, next).catch(() => {});
