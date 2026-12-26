@@ -1,8 +1,8 @@
 # Supported Services
 
-LinKHU는 `src/data.js`의 `MASTER_SITE_LIST`를 기준으로 총 258개 서비스를 지원한다.
+LinKHU는 `src/data.js`의 `MASTER_SITE_LIST`를 기준으로 총 262개 서비스를 지원한다.
 
-## 학사·포털 (20개)
+## 학사·포털 (21개)
 
 - 인포21
 - 경희대학교
@@ -24,8 +24,9 @@ LinKHU는 `src/data.js`의 `MASTER_SITE_LIST`를 기준으로 총 258개 서비�
 - 인포21 FAQ
 - 학생증 발급
 - 교직과정
+- 공용 소프트웨어
 
-## 생활·복지 (19개)
+## 생활·복지 (20개)
 
 - 에브리타임
 - 서울캠퍼스 식단
@@ -46,6 +47,7 @@ LinKHU는 `src/data.js`의 `MASTER_SITE_LIST`를 기준으로 총 258개 서비�
 - 장애학생지원센터(국제)
 - 분실물
 - 노트북 대여
+- 캠퍼스 Wi-Fi
 
 ## 장학·진로·창업 (7개)
 
@@ -57,7 +59,7 @@ LinKHU는 `src/data.js`의 `MASTER_SITE_LIST`를 기준으로 총 258개 서비�
 - UN 인턴십
 - 캠퍼스타운
 
-## 교육·역량 (25개)
+## 교육·역량 (26개)
 
 - SW중심대학사업단
 - AiKHU
@@ -84,6 +86,7 @@ LinKHU는 `src/data.js`의 `MASTER_SITE_LIST`를 기준으로 총 258개 서비�
 - RISE사업단(국제)
 - 차세대디스플레이 혁신융합대학
 - GC 서머 프로그램
+- 학위논문 제출
 
 ## 캠퍼스·문화 (26개)
 
@@ -114,7 +117,7 @@ LinKHU는 `src/data.js`의 `MASTER_SITE_LIST`를 기준으로 총 258개 서비�
 - 총학생회(서울)
 - 일반대학원 총학생회(국제)
 
-## 대학·행정 (26개)
+## 대학·행정 (27개)
 
 - 인권센터
 - 학군단
@@ -142,6 +145,7 @@ LinKHU는 `src/data.js`의 `MASTER_SITE_LIST`를 기준으로 총 258개 서비�
 - 총동문회
 - VPN
 - 기술이전센터
+- 네트워크 신청
 
 ## 단과대 (28개)
 
