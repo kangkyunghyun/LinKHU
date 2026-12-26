@@ -4,6 +4,10 @@
   const assets = "https://linkhu.nageunelab.com/assets/";
   const worker = "https://linkhu-promotions.nageunelab.workers.dev/";
   const categories = ["동아리", "행사", "학생 제작 서비스", "제휴", "기타"];
+  const invite = {
+    id: "local:invite", // 공개 목록의 식별자에는 콜론을 쓸 수 없다.
+    url: "https://linkhu.nageunelab.com/promote/",
+  };
 
   function day(value) {
     if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return NaN;
@@ -21,6 +25,8 @@
       || item.url.length > 1024 || !URL.canParse(item.url)) return false;
 
     const link = new URL(item.url);
+    const destination = link.origin + link.pathname.replace(/\/{2,}/g, "/");
+    if (destination === invite.url || destination + "/" === invite.url || destination === invite.url + "index.html") return false;
     return !link.username && !link.password && day(item.start) <= now
       && now < day(item.end) + 86400000;
   }
@@ -41,6 +47,9 @@
   }
 
   async function loadImage(item) {
+    if (item === invite) {
+      return document.getElementById("promotion-invite-template").content.firstElementChild.cloneNode(true);
+    }
     const response = await request("promotions/" + item.image, item.remote);
     if (!response.ok) return;
     const blob = await response.blob();
@@ -59,14 +68,14 @@
 
   async function show() {
     const box = document.getElementById("promotion");
-    if (box.dataset.enabled !== "true") return;
     const link = document.getElementById("promotion-link");
     const toggle = document.getElementById("promotion-toggle");
     const dismiss = document.getElementById("promotion-dismiss");
     const { dismissedPromotions = [] } = await chrome.storage.local.get("dismissedPromotions");
-    const closed = dismissedPromotions.filter(({ end }) => day(end) + 86400000 > Date.now());
+    const closed = dismissedPromotions.filter(({ id, end }) =>
+      id === invite.id || day(end) + 86400000 > Date.now());
     const skip = closed.map(({ id }) => id);
-    const active = (item) => eligible(item, Date.now(), skip);
+    const active = (item) => item === invite ? !skip.includes(invite.id) : eligible(item, Date.now(), skip);
     const slides = [];
     async function collect(remote) {
       const response = await request(remote ? "promotions" : "promotions.json", remote);
@@ -80,8 +89,10 @@
       }
     }
     // Give both feeds a chance in the initial shuffle without blocking on a slow origin.
-    const feeds = Promise.allSettled([collect(false), collect(true)]);
-    await Promise.race([feeds, new Promise((resolve) => setTimeout(resolve, 250))]);
+    const feeds = box.dataset.enabled === "true"
+      ? Promise.allSettled([collect(false), collect(true)]) : null;
+    if (feeds) await Promise.race([feeds, new Promise((resolve) => setTimeout(resolve, 250))]);
+    if (active(invite)) slides.push(invite);
     if (!slides.length) await feeds;
     if (!slides.length) return;
     shuffle(slides);
@@ -109,6 +120,7 @@
     }
 
     function expire() {
+      if (current === invite) return;
       const remaining = day(current.end) + 86400000 - Date.now();
       if (remaining > 0) {
         expiry = setTimeout(expire, Math.min(remaining, 2147483647));
@@ -213,7 +225,7 @@
       box.hidden = true;
       document.getElementById("promote-link").focus();
       skip.push(current.id);
-      closed.push({ id: current.id, end: current.end });
+      closed.push(current === invite ? { id: invite.id } : { id: current.id, end: current.end });
       move(1);
       try {
         await chrome.storage.local.set({ dismissedPromotions: closed });

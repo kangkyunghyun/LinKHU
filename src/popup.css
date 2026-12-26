@@ -93,7 +93,7 @@ header h1 {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: var(--space-12);
-  max-height: 300px;
+  max-height: 294px; /* 카드 세 줄과 두 줄 간격 */
   overflow-y: auto;
   overflow-x: hidden;
 
@@ -440,13 +440,34 @@ header h1 {
   user-select: none;
 }
 
-#promotion img {
+#promotion img,
+.promotion-invite {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
   object-fit: contain;
   pointer-events: none;
+}
+
+.promotion-invite {
+  background: var(--color-primary-soft);
+}
+
+.invite-copy {
+  transform: translateX(var(--space-12));
+}
+
+#invite-heading {
+  fill: var(--color-primary);
+  font-size: var(--text-heading);
+  font-weight: 700;
+}
+
+#invite-caption {
+  fill: var(--color-text-muted);
+  font-size: var(--text-caption);
+  letter-spacing: -0.5px;
 }
 
 #promotion button {

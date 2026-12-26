@@ -227,6 +227,7 @@ flowchart LR
 | 주소 | `https://linkhu.nageunelab.com/assets/promotions.json`. 표시 우선순위가 없는 JSON 배열. 게시물이 없으면 빈 배열 |
 | 공개 필드 | `id` 고유한 영문 소문자·숫자·하이픈 1~64자, `image` 같은 규칙의 파일 이름에 소문자 확장자 png, jpg, jpeg 중 하나를 붙임. 나머지는 아래 신청의 제목, 분류, 주소, 시작일과 종료일 |
 | 이미지 | `https://linkhu.nageunelab.com/assets/promotions/` 아래의 승인본. 공개 목록의 이름만 붙임 |
+| 내장 안내 | 확장에 포함한 이미지 한 장. 두 공개 목록에서 내장 안내 식별자와 신청 페이지 주소를 허용하지 않음 |
 | 조회 조건 | 확장에 포함된 홍보 조회 설정이 켜져야 두 목록과 이미지를 요청함. 기본값은 꺼짐 |
 | 자동 게시 | `https://linkhu-promotions.nageunelab.workers.dev/promotions`에 같은 형태의 배열. 식별자는 `p-` 뒤 난수 16바이트를 소문자 16진수로 붙임. 이미지는 `/promotions/{id}.png`. 두 경로 모두 인증 없는 GET으로 현재 게시 중인 승인본만 제공 |
 | 요청 | 목록과 이미지 요청마다 5초. 리디렉션, 인증 정보, 참조 주소 없이 받음. Pages는 브라우저 캐시를 쓰고 Worker는 모든 응답의 저장을 금지함. 광고주에게 조회 요청을 보내지 않음 |

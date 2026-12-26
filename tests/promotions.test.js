@@ -37,8 +37,19 @@ test("invalid entries cannot turn into promotions or cross-origin image requests
   for (const invalid of [
     { image: "../x.jpg" }, { image: "https://example.org/a.png" }, { image: "a.svg" },
     { image: "a.jpg?x" }, { url: "javascript:alert(1)" }, { url: "https://a:b@example.org" },
-    { url: "http://example.org" }, { category: "unknown" }, { end: "2030-02-30" }, { id: "" },
+    { url: "http://example.org" }, { url: "https://linkhu.nageunelab.com/promote" },
+    { id: "local:invite" }, { url: "https://linkhu.nageunelab.com/promote/?fake" },
+    { category: "unknown" }, { end: "2030-02-30" }, { id: "" },
   ]) assert.equal(eligible({ ...item, ...invalid }, first, []), false);
+});
+
+test("repeated slashes match the invite only on its own origin", () => {
+  for (const path of ["/promote//", "/promote//index.html"]) {
+    assert.equal(eligible({ ...item, url: origin + path }, first, []), false);
+    const external = { ...item, url: "https://example.org" + path };
+    assert.equal(eligible(external, first, []), true);
+    assert.equal(external.url, "https://example.org" + path);
+  }
 });
 
 test("published data contains only reviewed display fields and local assets", () => {
@@ -108,27 +119,27 @@ test("no public read, other origins, bad files, bad fields or excessive requests
   })).status, 429);
 });
 
-test("carousel skips broken images and never follows a swipe as a link click", async () => {
-  const slides = ["broken", "first", "second"].map((id) => ({
-    ...item, id, title: id, image: id + ".png", url: "https://example.org/" + id,
-    start: "2000-01-01", end: "2099-12-31",
-  }));
+async function popup(enabled, slides = [], storage = {}, random = 0.99) {
   const el = () => Object.assign(new EventTarget(), { hidden: true });
-  const box = Object.assign(el(), { dataset: { enabled: "true" }, matches: () => false });
+  const box = Object.assign(el(), { dataset: { enabled }, matches: () => false });
   const link = Object.assign(el(), {
     replaceChildren(img) { this.firstElementChild = img; },
     setPointerCapture() {},
   });
   const elements = {
+    "promotion-invite-template": {
+      content: { firstElementChild: { cloneNode: (deep) => ({ localName: "svg", deep }) } },
+    },
+    "promote-link": { focus() { this.focused = true; } },
     promotion: box, "promotion-link": link, "promotion-dismiss": el(), "promotion-toggle": el(),
   };
   const requests = [];
   const context = {
     module: {}, URL, AbortSignal,
-    chrome: { storage: { local: { get: async () => ({}) } } },
+    chrome: { storage: { local: { get: async () => storage, set: async (data) => Object.assign(storage, data) } } },
     document: Object.assign(el(), { getElementById: (id) => elements[id] }),
     matchMedia: () => Object.assign(el(), { matches: true }),
-    Math: Object.assign(Object.create(Math), { random: () => 0.99 }),
+    Math: Object.assign(Object.create(Math), { random: () => random }),
     Image: class { naturalWidth = 4; naturalHeight = 1; async decode() {} },
     clearTimeout() {}, setTimeout() {},
     async fetch(url) {
@@ -140,6 +151,15 @@ test("carousel skips broken images and never follows a swipe as a link click", a
   };
   require("node:vm").runInNewContext(fs.readFileSync(require.resolve("../src/promotion"), "utf8"), context);
   await context.module.exports.show();
+  return { box, link, requests, elements };
+}
+
+test("carousel skips broken images and never follows a swipe as a link click", async () => {
+  const slides = ["broken", "first", "second"].map((id) => ({
+    ...item, id, title: id, image: id + ".png", url: "https://example.org/" + id,
+    start: "2000-01-01", end: "2099-12-31",
+  }));
+  const { box, link, requests } = await popup("true", slides);
   assert.equal(box.hidden, false);
   assert.equal(link.href, slides[1].url);
   assert.equal(link.firstElementChild.alt, "first");
@@ -402,6 +422,7 @@ test("approval serves a public projection to the real popup, withdrawal removes 
   const requests = [];
   const context = {
     module: {}, URL, AbortSignal, clearTimeout() {}, setTimeout() {},
+    Math: Object.assign(Object.create(Math), { random: () => 0.99 }),
     chrome: { storage: { local: { get: async () => ({}) } } },
     document: Object.assign(el(), { getElementById: (key) => key === "promotion-link" ? link : key === "promotion" ? box : el() }),
     matchMedia: () => Object.assign(el(), { matches: true }),
@@ -484,23 +505,76 @@ test("private Pages views do not persist credentials, render user HTML or enable
   assert.match(policy, /발송일부터 30일간/);
 });
 
+test("invite uses one accessible inline image and popup theme tokens", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../src/popup.html"), "utf8");
+  const css = fs.readFileSync(path.join(__dirname, "../src/popup.css"), "utf8");
+  const template = html.match(/<template id="promotion-invite-template">([\s\S]*?)<\/template>/)[1];
+  assert.equal(template.match(/<svg\b/g).length, 1);
+  assert.match(template, /viewBox="0 0 272 68" role="img"\s+aria-labelledby="invite-heading invite-caption"/);
+  assert.match(template, /id="invite-heading"[^>]*>홍보 신청 안내</);
+  assert.match(template, /id="invite-caption"[^>]*>동아리, 행사, 직접 만든 서비스까지</);
+  assert.doesNotMatch(template, /style=|#[0-9a-f]{3,8}\b|<image\b|<script\b/i);
+  assert.match(css, /\.promotion-invite\s*\{[^}]*background: var\(--color-primary-soft\)/);
+  assert.match(css, /#invite-heading\s*\{[^}]*var\(--color-primary\)[^}]*var\(--text-heading\)/);
+  assert.match(css, /#invite-caption\s*\{[^}]*var\(--color-text-muted\)[^}]*var\(--text-caption\)/);
+  assert.match(css, /\.grid-container\s*\{[^}]*max-height: 294px/);
+});
+
 test("default popup keeps the application link but never starts either banner feed", async () => {
   const html = fs.readFileSync(path.join(__dirname, "../src/popup.html"), "utf8");
   assert.match(html, /id="promotion" data-enabled="false"[^>]* hidden/);
   assert.match(html, /id="promote-link" href="https:\/\/linkhu\.nageunelab\.com\/promote\/"/);
-  const calls = [];
   for (const enabled of [undefined, "false"]) {
-    const context = {
-      module: {}, AbortSignal,
-      document: { getElementById: () => ({ dataset: { enabled } }) },
-      chrome: { storage: { local: { get: async () => ({}) } } },
-      fetch: async (url) => { calls.push(url); return Response.json([]); },
-      setTimeout() {},
-    };
-    require("node:vm").runInNewContext(fs.readFileSync(require.resolve("../src/promotion"), "utf8"), context);
-    await context.module.exports.show();
+    const storage = {};
+    const { box, link, requests, elements } = await popup(enabled, [], storage);
+    assert.equal(box.hidden, false);
+    assert.equal(elements["promotion-toggle"].hidden, true);
+    assert.equal(link.href, origin + "/promote/");
+    assert.deepEqual(link.firstElementChild, { localName: "svg", deep: true });
+    assert.deepEqual(requests, []);
+    elements["promotion-dismiss"].dispatchEvent(new Event("click"));
+    await new Promise(setImmediate);
+    assert.equal(elements["promote-link"].focused, true);
+    assert.equal(box.hidden, true);
+    const reopened = await popup(enabled, [], storage);
+    assert.equal(reopened.box.hidden, true);
+    assert.deepEqual(reopened.requests, []);
   }
-  assert.deepEqual(calls, []);
+});
+
+test("invite shares the shuffle and dismissals stay independent", async () => {
+  const slides = [{ ...item, start: today(), end: today(2) }];
+  const invite = origin + "/promote/";
+  for (const random of [0, 0.99]) {
+    const storage = {};
+    const { link, elements } = await popup("true", slides, storage, random);
+    const [first, second] = random ? [item.url, invite] : [invite, item.url];
+    assert.equal(link.href, first);
+    for (const url of [second, first]) {
+      link.dispatchEvent(Object.assign(new Event("keydown"), { key: "ArrowRight" }));
+      await new Promise(setImmediate);
+      assert.equal(link.href, url);
+    }
+    elements["promotion-dismiss"].dispatchEvent(new Event("click"));
+    await new Promise(setImmediate);
+    assert.equal(link.href, second);
+    const reopened = await popup("true", slides, storage);
+    assert.equal(reopened.link.href, second);
+    reopened.elements["promotion-dismiss"].dispatchEvent(new Event("click"));
+    await new Promise(setImmediate);
+    assert.equal((await popup("true", slides, storage)).box.hidden, true);
+  }
+});
+
+test("external entries cannot impersonate the invite or displace it with a broken image", async () => {
+  const slides = [
+    { ...item, id: "local:invite" }, { ...item, url: origin + "/promote/" },
+    { ...item, image: "broken.png" },
+  ].map((entry) => ({ ...entry, start: today(), end: today(1) }));
+  const { link, requests } = await popup("true", slides);
+  assert.equal(link.href, origin + "/promote/");
+  assert.equal(requests.length, 3);
+  assert.ok(requests.at(-1).endsWith("broken.png"));
 });
 
 test("disabled or incomplete mail settings consume no attempts and allow recovery a day later", async (t) => {
