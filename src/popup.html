@@ -61,6 +61,36 @@
       <div id="grid-container" class="grid-container"></div>
 
       <div id="promotion-status" role="status"></div>
+      <template id="promotion-invite-template">
+        <svg class="promotion-invite" viewBox="0 0 272 68" role="img"
+             aria-labelledby="invite-heading invite-caption">
+          <defs>
+            <linearGradient id="invite-horn" x2="0" y2="1">
+              <stop stop-color="var(--color-primary)"/>
+              <stop offset=".52" stop-color="var(--color-primary-fill)"/>
+              <stop offset="1" stop-color="var(--color-primary-fill-strong)"/>
+            </linearGradient>
+          </defs>
+          <g class="invite-copy">
+            <text id="invite-heading" y="30">홍보 신청 안내</text>
+            <text id="invite-caption" y="50">동아리, 행사, 직접 만든 서비스까지</text>
+          </g>
+          <ellipse cx="221" cy="60" rx="22" ry="2.5" fill="var(--color-primary)" opacity=".12"/>
+          <g transform="translate(216 33) rotate(-16)">
+            <path d="M-17 6h11l2 18q0 3-3 3h-4q-2 0-2.5-3z" fill="var(--color-primary-fill-strong)"/>
+            <path d="M-15 8h5l2 16h-3z" fill="var(--color-primary-fill)"/>
+            <rect x="-26" y="-6" width="10" height="12" rx="5" fill="var(--color-primary-fill-strong)"/>
+            <rect x="-22" y="-9" width="17" height="18" rx="5" fill="url(#invite-horn)"/>
+            <path d="M-9-9Q2-10 17-20v40Q3 10-9 9z" fill="url(#invite-horn)"/>
+            <path d="M-9-6Q2-7 13-14L12-9Q2-4-9-3z" fill="var(--color-on-primary)" opacity=".35"/>
+            <path d="M-10-9V9" stroke="var(--color-on-primary)" stroke-width="3"/>
+            <ellipse cx="17" rx="8" ry="21" fill="var(--color-primary)"/>
+            <ellipse cx="18" rx="6" ry="18" fill="var(--color-primary-fill-strong)" stroke="var(--color-on-primary)" stroke-width="2"/>
+            <path d="M12-6a6 6 0 0 1 0 12q-1-6 0-12" fill="var(--color-on-primary)"/>
+            <path d="M29 9l8 1M27 15l6 4M23 20l3 5" fill="none" stroke="var(--color-primary)" stroke-width="2.7" stroke-linecap="round"/>
+          </g>
+        </svg>
+      </template>
       <aside id="promotion" data-enabled="false" aria-label="LinKHU 홍보" hidden>
         <button id="promotion-toggle" type="button" hidden>자동 넘김 멈추기</button>
         <a id="promotion-link" target="_blank" rel="noopener noreferrer" draggable="false"

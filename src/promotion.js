@@ -48,11 +48,7 @@
 
   async function loadImage(item) {
     if (item === invite) {
-      const img = new Image();
-      img.alt = "홍보 신청 안내. 동아리, 행사, 직접 만든 서비스까지";
-      img.src = "promotion-invite.svg";
-      await img.decode();
-      return img;
+      return document.getElementById("promotion-invite-template").content.firstElementChild.cloneNode(true);
     }
     const response = await request("promotions/" + item.image, item.remote);
     if (!response.ok) return;

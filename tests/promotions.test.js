@@ -127,6 +127,9 @@ async function popup(enabled, slides = [], storage = {}, random = 0.99) {
     setPointerCapture() {},
   });
   const elements = {
+    "promotion-invite-template": {
+      content: { firstElementChild: { cloneNode: (deep) => ({ localName: "svg", deep }) } },
+    },
     "promote-link": { focus() { this.focused = true; } },
     promotion: box, "promotion-link": link, "promotion-dismiss": el(), "promotion-toggle": el(),
   };
@@ -502,6 +505,21 @@ test("private Pages views do not persist credentials, render user HTML or enable
   assert.match(policy, /발송일부터 30일간/);
 });
 
+test("invite uses one accessible inline image and popup theme tokens", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../src/popup.html"), "utf8");
+  const css = fs.readFileSync(path.join(__dirname, "../src/popup.css"), "utf8");
+  const template = html.match(/<template id="promotion-invite-template">([\s\S]*?)<\/template>/)[1];
+  assert.equal(template.match(/<svg\b/g).length, 1);
+  assert.match(template, /viewBox="0 0 272 68" role="img"\s+aria-labelledby="invite-heading invite-caption"/);
+  assert.match(template, /id="invite-heading"[^>]*>홍보 신청 안내</);
+  assert.match(template, /id="invite-caption"[^>]*>동아리, 행사, 직접 만든 서비스까지</);
+  assert.doesNotMatch(template, /style=|#[0-9a-f]{3,8}\b|<image\b|<script\b/i);
+  assert.match(css, /\.promotion-invite\s*\{[^}]*background: var\(--color-primary-soft\)/);
+  assert.match(css, /#invite-heading\s*\{[^}]*var\(--color-primary\)[^}]*var\(--text-heading\)/);
+  assert.match(css, /#invite-caption\s*\{[^}]*var\(--color-text-muted\)[^}]*var\(--text-caption\)/);
+  assert.match(css, /\.grid-container\s*\{[^}]*max-height: 294px/);
+});
+
 test("default popup keeps the application link but never starts either banner feed", async () => {
   const html = fs.readFileSync(path.join(__dirname, "../src/popup.html"), "utf8");
   assert.match(html, /id="promotion" data-enabled="false"[^>]* hidden/);
@@ -512,8 +530,7 @@ test("default popup keeps the application link but never starts either banner fe
     assert.equal(box.hidden, false);
     assert.equal(elements["promotion-toggle"].hidden, true);
     assert.equal(link.href, origin + "/promote/");
-    assert.equal(link.firstElementChild.src, "promotion-invite.svg");
-    assert.match(link.firstElementChild.alt, /홍보 신청 안내/);
+    assert.deepEqual(link.firstElementChild, { localName: "svg", deep: true });
     assert.deepEqual(requests, []);
     elements["promotion-dismiss"].dispatchEvent(new Event("click"));
     await new Promise(setImmediate);
