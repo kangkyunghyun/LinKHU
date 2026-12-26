@@ -32,7 +32,7 @@
 - 다크 모드 지원
 - 자동 주소 업데이트 반영
 
-Chrome, Whale, Firefox 및 크로미움 기반 브라우저에서 무료로 쓸 수 있고, 광고와 로그인 없이 사용 기록도 보내지 않습니다.
+Chrome, Whale, Firefox 및 크로미움 기반 브라우저에서 무료로 쓸 수 있고, 로그인 없이 이용할 수 있습니다. 팝업 아래에 홍보나 제휴 광고가 표시될 수 있습니다. 사용 기록은 보내지 않습니다.
 
 자세한 사항은 아래 페이지를 통해 확인해 주세요.
 https://linkhu.nageunelab.com/?utm_source=everytime

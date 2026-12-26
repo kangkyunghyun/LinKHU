@@ -1,14 +1,15 @@
 # 5. 계약
 
-이 문서는 LinKHU가 랜딩 산출물, GitHub API, Google Forms, Google Analytics와 주고받는 값의 계약을 정한다.
+이 문서는 LinKHU가 랜딩 산출물, GitHub API, Google Forms, Google Analytics, 홍보 접수 서버와 주고받는 값의 계약을 정한다.
 
 실패했을 때의 화면 동작과 문구는 오류 처리에, 데이터 스키마와 산출물 생성 동작은 데이터에, 랜딩 배포는 배포에, 저장 키는 상태에, 문의 폼 점검 절차는 테스트 케이스에 있다. ([7-1 오류 처리](7-1-ERROR-HANDLING.md), [6-2-1 스키마](6-2-DATA.md#6-2-1-스키마), [6-2-4 검증 파이프라인](6-2-DATA.md#6-2-4-검증-파이프라인), [7-4-5 랜딩 적용과 복구](7-4-DEPLOYMENT.md#7-4-5-랜딩-적용과-복구), [4-5-1 저장 키 목록](4-5-STATE.md#4-5-1-저장-키-목록), [7-2-5 특별 검증 절차](7-2-TEST-CASES.md#7-2-5-특별-검증-절차))
 
 ```mermaid
 %%{init: {"flowchart": {"curve": "basis", "nodeSpacing": 24, "rankSpacing": 56}}}%%
 flowchart LR
-    O["`**설정**`"] -->|문의| GF["`**Google Forms**`"]
-    P["`**팝업**`"] -->|문의| GF
+    P["`**팝업**`"] -->|홍보| B["`**홍보 목록과 이미지**`"]
+    P -->|문의| GF["`**Google Forms**`"]
+    O["`**설정**`"] -->|문의| GF
     P -->|최신 버전| GH["`**GitHub API**`"]
     LD["`**랜딩**`"] -->|문의| GF
     LD -->|릴리스 목록| GH
@@ -17,17 +18,18 @@ flowchart LR
 서비스 목록 데이터
 아이콘 사본`"]
     D["`**지원 서비스 목록**`"] -->|생성| S
+    F["`**홍보 신청**`"] -->|제출| CF["`**Cloudflare**`"]
     classDef comp fill:#E8F2E8,stroke:#527A59,color:#182D1D
     classDef ext fill:#F4F6F4,stroke:#9BA99E,color:#253C2C
-    class O,P,LD,S,D comp
-    class GF,GH,GA ext
+    class O,P,LD,S,D,F,B comp
+    class GF,GH,GA,CF ext
 ```
 
 <br>
 
 ### 5-1 연동 대상과 방식
 
-서버가 없으므로 자체 API는 없다.
+자체 API는 [홍보 신청](#5-7-홍보)에만 쓴다. 공개 홍보 목록과 이미지도 같은 절에 있다. 아래는 그 외 연동이다.
 
 | 대상 | 부르는 곳 | 시작 | 방식 | 성공 | 실패 |
 | --- | --- | --- | --- | --- | --- |
@@ -212,3 +214,32 @@ flowchart LR
 | 사용자에게 보일 내용만 고름 | 받은 값을 그대로 노출하지 않음 |
 | 파서 같은 의존성을 늘리지 않음 | 의존성 없는 구성 |
 | 응답은 신뢰하지 않는 입력으로 다룸 | 외부 시스템은 통제할 수 없음 |
+
+<br>
+
+### 5-7 홍보
+
+**1. 공개 목록**
+
+| 항목 | 값 |
+| --- | --- |
+| 주소 | `https://linkhu.nageunelab.com/assets/promotions.json`. 표시 우선순위가 없는 JSON 배열. 게시물이 없으면 빈 배열 |
+| 공개 필드 | `id` 고유한 영문 소문자·숫자·하이픈 1~64자, `image` 같은 규칙의 파일 이름에 소문자 확장자 png, jpg, jpeg 중 하나를 붙임. 나머지는 아래 신청의 제목, 분류, 주소, 시작일과 종료일 |
+| 이미지 | `https://linkhu.nageunelab.com/assets/promotions/` 아래의 승인본. 공개 목록의 이름만 붙임 |
+| 요청 | 브라우저 HTTP 캐시 사용. 목록과 이미지 요청마다 5초. 리디렉션, 인증 정보, 참조 주소 없이 받음. 신청 서버나 광고주에게 조회 요청을 보내지 않음 |
+
+<br>
+
+**2. 신청**
+
+| 항목 | 값 |
+| --- | --- |
+| 주소 | `https://linkhu-promotions.nageunelab.workers.dev/applications`. `https://linkhu.nageunelab.com` 원본만 허용. 사전 확인과 제출만 받음. 공개 조회 없음 |
+| 제출 | POST multipart/form-data. 각 필드 한 번씩 필수, 다른 필드 금지. 전체 2MiB + 32KiB 이하. 인증 정보와 참조 주소를 보내지 않음. 30초 한도 |
+| 제목과 분류 | `title` 최대 16자, `category` 동아리, 행사, 학생 제작 서비스, 제휴, 기타 중 하나 |
+| 주소 | `url` 로그인 정보가 없는 HTTPS 주소 1024자 이내 |
+| 기간 | `start`, `end` 한국 시각의 실제 날짜 YYYY-MM-DD. 신청은 오늘부터 시작 가능, 시작일과 종료일 포함 |
+| 파일 | `image` PNG 또는 JPEG 한 장, 2MiB 이하. 가로 4096px 이하, 가로가 세로의 4배. 접수 시 파일 선언과 본문 구조, 크기를 검사함 |
+| 비공개 | `description` 신청 내용 1000자, `email` 이메일 254자 이내. `consent`, `transfer` 모두 `yes` |
+| 저장 | 정규화한 신청과 파일의 SHA-256을 키로 사용. 접수 시각과 신청 필드, 이미지 형식과 Base64를 JSON 한 건에 저장하고 30일 뒤 자동 삭제. 파일 이름과 IP는 저장하지 않음 |
+| 응답 | 저장 성공 201, 같은 신청 확인 200. 두 경우에만 `id`에 키를 담아 반환. KV 반영 지연 중 동시 재시도는 같은 키에 덮어쓸 수 있음. 마지막 쓰기부터 보유 기간을 셈 |
