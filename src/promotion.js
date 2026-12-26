@@ -25,7 +25,7 @@
       || item.url.length > 1024 || !URL.canParse(item.url)) return false;
 
     const link = new URL(item.url);
-    const destination = link.origin + link.pathname;
+    const destination = link.origin + link.pathname.replace(/\/{2,}/g, "/");
     if (destination === invite.url || destination + "/" === invite.url || destination === invite.url + "index.html") return false;
     return !link.username && !link.password && day(item.start) <= now
       && now < day(item.end) + 86400000;

@@ -43,6 +43,15 @@ test("invalid entries cannot turn into promotions or cross-origin image requests
   ]) assert.equal(eligible({ ...item, ...invalid }, first, []), false);
 });
 
+test("repeated slashes match the invite only on its own origin", () => {
+  for (const path of ["/promote//", "/promote//index.html"]) {
+    assert.equal(eligible({ ...item, url: origin + path }, first, []), false);
+    const external = { ...item, url: "https://example.org" + path };
+    assert.equal(eligible(external, first, []), true);
+    assert.equal(external.url, "https://example.org" + path);
+  }
+});
+
 test("published data contains only reviewed display fields and local assets", () => {
   const entries = require("../landing/assets/promotions.json");
   assert.ok(Array.isArray(entries));
