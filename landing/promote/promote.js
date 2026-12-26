@@ -1,6 +1,7 @@
 "use strict";
 
 const form = document.querySelector("form");
+const accepting = form.dataset.open === "true";
 const fields = form.elements;
 const section = form.querySelector("fieldset");
 const result = document.getElementById("result");
@@ -59,6 +60,7 @@ fields.image.addEventListener("change", checkImage);
 form.addEventListener("input", update);
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (!accepting) return;
   update();
   if (section.disabled || !form.reportValidity()) return;
   const body = new FormData(form);
@@ -94,3 +96,9 @@ form.addEventListener("submit", async (event) => {
 
 update();
 section.disabled = false;
+if (accepting) {
+  document.getElementById("preparing").hidden = true;
+  document.getElementById("instructions").hidden = false;
+  submit.disabled = false;
+  submit.textContent = "홍보 신청 보내기";
+}

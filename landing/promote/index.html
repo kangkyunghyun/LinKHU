@@ -2,6 +2,7 @@
 <html lang="ko">
 <head>
   <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="form-action 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex">
@@ -19,9 +20,10 @@
   </header>
   <main>
     <h1>홍보 신청</h1>
-    <p>경희대 구성원에게 알리고 싶은 소식을 보내 주세요.<br>운영자가 검토한 뒤 팝업 하단에 홍보 또는 제휴 광고로 표시해요. 게재 여부와 일정은 이메일로 알려 드려요.</p>
+    <p id="preparing">홍보 신청 접수를 준비하고 있어요. 지금은 배너를 미리 볼 수만 있고 입력한 내용과 파일은 전송되지 않아요.</p>
+    <p id="instructions" hidden>경희대 구성원에게 알리고 싶은 소식을 보내 주세요.<br>운영자가 검토한 뒤 팝업 하단에 홍보 또는 제휴 광고로 표시해요. 게재 여부와 일정은 이메일로 알려 드려요.</p>
     <noscript>신청하려면 자바스크립트를 켜 주세요.</noscript>
-    <form method="post" enctype="multipart/form-data">
+    <form data-open="false" method="post" enctype="multipart/form-data">
       <fieldset disabled>
         <legend>홍보할 소식</legend>
         <label>분류
@@ -63,7 +65,7 @@
         <label class="check"><input type="checkbox" name="consent" value="yes" required>개인정보 수집과 이용, 승인된 홍보물 공개에 동의합니다.</label>
         <p>제출 시 신청 자료를 Cloudflare, Inc.의 해외 서버로 전송해 30일간 보관합니다. 두 동의 모두 거부할 수 있으며 거부하면 홍보 신청만 제한됩니다. <a href="../privacy/#promotion-notice" target="_blank" rel="noopener noreferrer">개인정보 처리방침 및 국외 이전 안내 (새 창)</a></p>
         <label class="check"><input type="checkbox" name="transfer" value="yes" required>신청 자료의 국외 이전에 동의합니다.</label>
-        <button type="submit">홍보 신청 보내기</button>
+        <button type="submit" disabled>접수 준비 중</button>
       </fieldset>
       <p id="result" role="status" tabindex="-1"></p>
     </form>

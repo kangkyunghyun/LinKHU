@@ -58,6 +58,7 @@ form p { font-size: 14px; }
 form a { text-decoration: underline; }
 button { margin-top: 32px; background: var(--accent-fill); color: var(--on-accent); font-weight: bold; cursor: pointer; border: none; }
 button:disabled { cursor: wait; }
+button[disabled] { cursor: not-allowed; color: var(--muted); background: var(--soft); }
 #result, #image-error { color: var(--accent); font-size: 16px; }
 #result:not(:empty) { padding: 18px; background: var(--accent-soft); border-radius: 12px; }
 

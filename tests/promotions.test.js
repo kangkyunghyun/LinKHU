@@ -183,3 +183,36 @@ test("carousel skips broken images and never follows a swipe as a link click", a
   assert.equal(link.href, slides[1].url);
   assert.equal(requests.filter((url) => url.endsWith("broken.png")).length, 1);
 });
+
+test("promotion applications only submit after explicit activation", async () => {
+  const dir = path.join(__dirname, "../landing/promote");
+  const html = fs.readFileSync(path.join(dir, "index.html"), "utf8");
+  assert.match(html, /form-action 'none'/);
+  assert.match(html, /<fieldset disabled>/);
+  assert.match(html, /<button type="submit" disabled>/);
+  const source = fs.readFileSync(path.join(dir, "promote.js"), "utf8");
+  for (const open of [undefined, "false", "true"]) {
+    const field = { value: "", setCustomValidity() {}, addEventListener() {} };
+    const parts = { fieldset: { disabled: true }, button: { disabled: true }, ".picture img": {} };
+    const elements = { image: field, title: field, url: field, description: field, start: {}, end: {} };
+    const listeners = {};
+    const form = {
+      dataset: { open }, elements,
+      querySelector: (key) => parts[key],
+      addEventListener: (key, fn) => { listeners[key] = fn; },
+      reportValidity: () => true,
+    };
+    let calls = 0;
+    require("node:vm").runInNewContext(source, {
+      document: { querySelector: () => form, getElementById: () => ({ focus() {} }) },
+      FormData: class {}, URL, AbortSignal,
+      fetch: async () => { calls++; return { status: 429 }; },
+    });
+    assert.equal(parts.fieldset.disabled, false);
+    assert.equal(parts.button.disabled, open !== "true");
+    let prevented = false;
+    await listeners.submit({ preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(calls, open === "true" ? 1 : 0);
+  }
+});
