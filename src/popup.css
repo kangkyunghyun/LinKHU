@@ -161,7 +161,7 @@ header h1 {
   display: flex;
   justify-content: center;
   align-items: center;
-  gap: var(--space-8);
+  gap: var(--space-20);
   margin-top: var(--space-12);
 }
 
@@ -179,11 +179,6 @@ header h1 {
 .footer-link:hover {
   color: var(--color-primary);
   text-decoration: underline;
-}
-
-.footer-divider {
-  color: var(--color-border);
-  font-size: var(--text-caption);
 }
 
 .feedback-panel {
