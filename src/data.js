@@ -876,6 +876,34 @@ const MASTER_SITE_LIST = [
     imgSrc: "images/common/tlo.png",
     category: "대학·행정",
   },
+  {
+    id: "shared-software",
+    name: "공용 소프트웨어",
+    url: "https://ois.khu.ac.kr/ois/user/bbs/BMSR00040/list.do?menuNo=14000031",
+    imgSrc: "images/common/shared-software.png",
+    category: "학사·포털",
+  },
+  {
+    id: "wifi",
+    name: "캠퍼스 Wi-Fi",
+    url: "https://ois.khu.ac.kr/ois/user/contents/view.do?menuNo=14000035",
+    imgSrc: "images/common/wifi.png",
+    category: "생활·복지",
+  },
+  {
+    id: "dcollection",
+    name: "학위논문 제출",
+    url: "https://khu.dcollection.net/",
+    imgSrc: "images/common/dcollection.png",
+    category: "교육·역량",
+  },
+  {
+    id: "network",
+    name: "네트워크 신청",
+    url: "https://infrahelp.khu.ac.kr/bbs/login.php",
+    imgSrc: "images/common/network.png",
+    category: "대학·행정",
+  },
 
   // 단과대
   {
