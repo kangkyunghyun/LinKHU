@@ -1,0 +1,36 @@
+import { states, get, api } from "../review.js";
+
+let active = true;
+window.addEventListener("pagehide", () => {
+  active = false;
+  get("detail").hidden = true;
+  get("detail").replaceChildren();
+  get("notice").textContent = "신청 상태를 보려면 안내 메일의 링크를 다시 열어 주세요.";
+});
+
+async function show() {
+  const token = location.hash.slice(1);
+  history.replaceState(null, "", location.pathname);
+  if (!/^[a-f0-9]{64}$/.test(token)) throw 404;
+  get("notice").textContent = "신청 상태를 불러오고 있어요.";
+  const entry = await (await api("status", token)).json();
+  if (!active) return;
+  const descriptions = {
+    received: "운영자가 검토한 뒤 승인 여부와 일정을 이메일로 안내해요.",
+    reviewing: "운영자가 신청 내용을 검토하고 있어요.",
+    rejected: "반려 사유\n" + entry.reason,
+    withdrawn: "승인이 철회되어 배너가 표시되지 않아요.",
+  };
+  get("state").textContent = states[entry.state];
+  get("receipt").textContent = "접수 번호 " + entry.receipt;
+  get("description").textContent = descriptions[entry.state] || `게시 기간 ${entry.start} ~ ${entry.end} (한국 시간)`;
+  get("detail").hidden = false;
+  get("notice").textContent = "";
+}
+
+show().catch((error) => {
+  if (!active) return;
+  get("notice").textContent = error === 404
+    ? "링크가 만료되었거나 올바르지 않아요. 안내 메일의 링크를 다시 열어 주세요."
+    : "상태를 불러오지 못했어요. 잠시 뒤 안내 메일의 링크를 다시 열어 주세요.";
+});

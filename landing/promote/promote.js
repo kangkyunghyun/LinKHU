@@ -14,10 +14,11 @@ function update() {
   preview.alt = fields.title.value.trim() || "선택한 배너";
   const today = new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10);
   fields.start.min = today;
+  fields.start.max = fields.end.max = new Date(Date.now() + 29 * 86400000 + 9 * 3600000).toISOString().slice(0, 10);
   fields.end.min = fields.start.value || today;
   const url = URL.canParse(fields.url.value) ? new URL(fields.url.value) : null;
   fields.url.setCustomValidity(url?.protocol === "https:" && !url.username && !url.password
-    && /^https:\/\//i.test(fields.url.value) ? "" : "로그인 정보가 없는 https:// 주소를 입력해 주세요.");
+    && !/[\s\\]/.test(fields.url.value) && /^https:\/\/[^/]/i.test(fields.url.value) ? "" : "로그인 정보가 없는 https:// 주소를 입력해 주세요.");
   for (const field of [fields.title, fields.description]) {
     field.setCustomValidity(field.value.trim() ? "" : "내용을 입력해 주세요.");
   }
@@ -73,7 +74,7 @@ form.addEventListener("submit", async (event) => {
       redirect: "error", signal: AbortSignal.timeout(30000),
     });
     if (response.status === 429) {
-      result.textContent = "신청이 많아요. 1분 뒤에 다시 보내 주세요.";
+      result.textContent = "신청 한도에 도달했어요. 1분 뒤 다시 시도해 주세요. 같은 이메일로는 24시간에 3건까지 신청할 수 있어요.";
     } else if ([400, 413, 415].includes(response.status)) {
       result.textContent = "입력한 주소, 날짜, 이메일과 이미지 형식 및 크기를 확인해 주세요.";
     } else if (response.ok) {
@@ -81,7 +82,7 @@ form.addEventListener("submit", async (event) => {
       if (!/^[a-f0-9]{64}$/.test(id)) throw new Error();
       form.reset();
       section.hidden = true;
-      result.textContent = "신청을 접수했습니다. 검토 후 이메일로 알려 드릴게요. 접수 번호 " + id.slice(0, 12);
+      result.textContent = "신청을 접수했습니다. 운영자가 검토한 뒤 승인 여부와 게시 일정을 이메일로 안내해요. 접수 메일의 전용 링크에서 상태를 확인할 수 있어요. 접수 번호 " + id.slice(0, 12);
     } else {
       throw new Error();
     }
