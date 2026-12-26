@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="272" height="68" viewBox="0 0 272 68" lang="ko">
+  <title>홍보 신청 안내</title>
+  <desc>동아리, 행사, 직접 만든 서비스까지</desc>
+  <defs>
+    <linearGradient id="paper" x2="1" y2=".35">
+      <stop stop-color="#fff8ef"/>
+      <stop offset="1" stop-color="#ffe4d7"/>
+    </linearGradient>
+    <linearGradient id="horn" x2="0" y2="1">
+      <stop stop-color="#ff6954"/>
+      <stop offset=".52" stop-color="#e63438"/>
+      <stop offset="1" stop-color="#a10f2b"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#paper)" d="M0 0h272v68H0z"/>
+  <g font-family="'Apple SD Gothic Neo', 'Malgun Gothic', 'Noto Sans KR', sans-serif">
+    <text x="14" y="30" font-size="18" font-weight="800" fill="#8c1028">홍보 신청 안내</text>
+    <text x="14" y="50" font-size="11.5" font-weight="500" fill="#663039">동아리, 행사, 직접 만든 서비스까지</text>
+  </g>
+  <ellipse cx="221" cy="60" rx="22" ry="2.5" fill="#ba313a" opacity=".12"/>
+  <g transform="translate(216 33) rotate(-16)">
+    <path d="M-17 6h11l2 18q0 3-3 3h-4q-2 0-2.5-3z" fill="#7d1730"/>
+    <path d="M-15 8h5l2 16h-3z" fill="#b52a38"/>
+    <rect x="-26" y="-6" width="10" height="12" rx="5" fill="#92182d"/>
+    <rect x="-22" y="-9" width="17" height="18" rx="5" fill="url(#horn)"/>
+    <path d="M-9-9Q2-10 17-20v40Q3 10-9 9z" fill="url(#horn)"/>
+    <path d="M-9-6Q2-7 13-14L12-9Q2-4-9-3z" fill="#ffb29b" opacity=".7"/>
+    <path d="M-10-9V9" stroke="#ffe0bf" stroke-width="3"/>
+    <ellipse cx="17" rx="8" ry="21" fill="#ff7861"/>
+    <ellipse cx="18" rx="6" ry="18" fill="#8c1028" stroke="#ffe6ca" stroke-width="2"/>
+    <path d="M12-6a6 6 0 0 1 0 12q-1-6 0-12" fill="#ffad81"/>
+    <path d="M29 9l8 1M27 15l6 4M23 20l3 5" fill="none" stroke="#d12c36" stroke-width="2.7" stroke-linecap="round"/>
+  </g>
+</svg>

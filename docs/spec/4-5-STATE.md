@@ -16,7 +16,7 @@
 | --- | --- | --- | --- |
 | `userOrder` | 서비스 식별자 배열 | 설정의 저장 버튼에서 씀<br>팝업과 설정에서 읽음 | 사용자 설정 |
 | `themeMode` | `system`, `light`, `dark` 중 하나 | 팝업과 설정의 테마 토글에서 씀<br>팝업과 설정에서 읽음 | 사용자 설정, 즉시 반영 |
-| `dismissedPromotions` | 닫은 홍보의 식별자와 종료일 배열. 닫을 때 만료분을 제거 | 팝업 | 사용자 설정, 즉시 반영 |
+| `dismissedPromotions` | 닫은 홍보 목록. 내장 안내는 식별자만 저장하고 만료되지 않음. 외부 배너는 식별자와 종료일을 저장하고 닫을 때 만료분을 제거 | 팝업 | 사용자 설정, 즉시 반영 |
 | `shortcutNoticeDismissed` | `true` | 팝업에서 쓰고 읽음 | 사용자 설정, 즉시 반영 |
 | `latestReleaseVersion` | 최신 릴리스 버전 문자열. 앞의 `v`를 뗀 값 | 팝업의 버전 안내 | 내부 캐시 |
 | `latestReleaseVersionTime` | 최신 릴리스 버전을 조회한 시각(ms) | 팝업의 버전 안내 | 내부 캐시 |
