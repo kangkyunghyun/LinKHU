@@ -87,7 +87,8 @@ flowchart LR
 | 기여자 | 외부에서 PR을 보내는 사람 | 데이터 수정과 기능 제안 |
 | 브라우저 스토어 | Chrome Web Store, Firefox Add-ons, Whale Store | 확장 배포와 자동 업데이트 |
 | GitHub | 저장소, Releases, Pages | 소스 관리와 CI, 릴리스 배포, 랜딩 배포, 최신 버전 조회 |
-| Cloudflare | 홍보 신청의 접수와 비공개 보관 | 운영자만 원본을 보고 공개본을 따로 게시함 |
+| Cloudflare | 홍보 신청과 검토, 게시 | 운영자만 원본을 보고 게시 기간에 승인본만 공개함 |
+| Resend | 신청자에게 이메일 안내 | 접수와 결정 알림을 발송함 |
 | Google Forms | 문의 수집 폼 | 팝업, 설정, 랜딩의 문의 수집 |
 | Google Analytics | 랜딩 분석 | 랜딩 방문과 이용 흐름 집계 |
 

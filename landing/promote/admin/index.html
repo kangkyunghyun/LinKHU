@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex,nofollow">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob:; connect-src https://linkhu-promotions.nageunelab.workers.dev; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>홍보 관리 | LinKHU</title>
+  <link rel="icon" href="../../assets/linkhu-icon.png">
+  <link rel="stylesheet" href="../../landing.css">
+  <link rel="stylesheet" href="../promote.css">
+  <link rel="stylesheet" href="../review.css">
+  <script src="../../theme.js"></script>
+  <script type="module" src="admin.js"></script>
+</head>
+<body>
+  <header>
+    <a href="../../"><img src="../../assets/linkhu-icon.png" width="28" height="28" alt="">LinKHU</a>
+    <button id="logout" class="secondary" hidden>로그아웃</button>
+  </header>
+  <main>
+    <h1>홍보 관리</h1>
+    <noscript>이 화면을 사용하려면 자바스크립트를 켜 주세요.</noscript>
+    <p id="notice" role="status" tabindex="-1"></p>
+    <form id="login" autocomplete="off" method="post">
+      <label>관리자 토큰<input type="password" id="token" required autocomplete="off" maxlength="64"></label>
+      <p>이 탭을 새로 열거나 새로고침하면 다시 입력해야 해요.</p>
+      <button>관리자 로그인</button>
+    </form>
+    <div id="desk" hidden>
+      <section aria-label="신청 목록">
+        <div class="tools">
+          <label>신청 상태<select id="filter"><option value="">전체</option></select></label>
+          <button id="refresh" class="secondary">새로고침</button>
+        </div>
+        <p id="count" role="status"></p>
+        <div id="list"></div>
+      </section>
+      <article id="detail" hidden>
+        <h2 id="title" tabindex="-1"></h2>
+        <p id="summary"></p>
+        <img id="original" alt="" hidden>
+        <p id="image-note"></p>
+        <dl id="facts"></dl>
+        <button id="review" hidden>검토 시작</button>
+        <form id="approve" hidden>
+          <h3>게시 기간 확정</h3>
+          <p id="range"></p>
+          <div class="dates">
+            <label>시작일<input type="date" name="start" required></label>
+            <label>종료일<input type="date" name="end" required></label>
+          </div>
+          <p>게시 권리, 개인정보, 연결 주소와 제휴 광고 표시를 확인해 주세요. 승인하면 해당 기간에 팝업에 자동으로 게시됩니다.</p>
+          <button>기간 확정 후 승인</button>
+        </form>
+        <form id="reject" hidden>
+          <label>반려 사유<input name="reason" required maxlength="300"></label>
+          <p>신청자에게 그대로 전달돼요. 개인정보는 적지 마세요.</p>
+          <button class="secondary">반려하기</button>
+        </form>
+        <button id="withdraw" class="secondary" hidden>승인 철회</button>
+        <h3>안내 메일</h3>
+        <p>발송 요청을 수락해도 수신함에 도착하지 않을 수 있어요. 결과가 불분명할 때는 Resend 발송 내역을 먼저 확인해 주세요. 첫 요청 후 23시간 안에만 다시 요청할 수 있어요.</p>
+        <div id="mail"></div>
+      </article>
+    </div>
+  </main>
+</body>
+</html>

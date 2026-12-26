@@ -1,0 +1,233 @@
+import { states, get, api } from "../review.js";
+
+const mailStates = {
+  pending: "발송 대기", sending: "요청 중", accepted: "발송 요청 수락",
+  unknown: "요청 결과 미확인", failed: "발송 요청 실패",
+};
+const date = (ms = Date.now()) => new Date(ms + 9 * 3600000).toISOString().slice(0, 10);
+const notice = get("notice");
+const desk = get("desk");
+const login = get("login");
+const filter = get("filter");
+const original = get("original");
+const approve = get("approve");
+const reject = get("reject");
+let session;
+let entries = [];
+let selected;
+let busy = false;
+
+function clearDetail() {
+  selected = null;
+  get("detail").hidden = true;
+  for (const id of ["title", "summary", "facts", "mail", "range", "image-note"]) get(id).replaceChildren();
+  original.removeAttribute("src");
+  original.alt = "";
+  original.hidden = true;
+  approve.reset();
+  for (const input of approve.querySelectorAll("input")) {
+    input.removeAttribute("min");
+    input.removeAttribute("max");
+  }
+  reject.reset();
+  reject.elements.reason.setCustomValidity("");
+}
+
+function logout() {
+  session = null;
+  busy = false;
+  entries = [];
+  clearDetail();
+  get("list").replaceChildren();
+  get("count").textContent = notice.textContent = "";
+  filter.value = "";
+  desk.hidden = get("logout").hidden = true;
+  login.hidden = login.inert = false;
+  login.reset();
+  get("token").focus();
+}
+
+function run(work) {
+  if (busy) return;
+  busy = desk.inert = login.inert = true;
+  const current = session;
+  notice.textContent = "처리하고 있어요.";
+  // Invalidate delayed responses, including image decoding, on logout.
+  const check = () => { if (current !== session) throw new Error(); };
+  async function request(path = "", body) {
+    check();
+    const response = await api("admin" + path, body, current.token);
+    const data = response.status === 204 ? null
+      : path.endsWith("/image") ? await response.blob() : await response.json();
+    check();
+    return data;
+  }
+  work(request, check).then(() => {
+    check();
+    notice.textContent = "";
+  }).catch((error) => {
+    if (current !== session) return;
+    if (error === 401 || desk.hidden) logout();
+    const errors = {
+      401: "관리자 토큰을 확인해 주세요.",
+      400: "게시 기간이나 반려 사유를 확인해 주세요.",
+      409: "신청 상태가 바뀌었거나 재시도할 수 없어요. 목록을 새로고침해 주세요.",
+      415: "게시용 이미지를 만들 수 없어요. 원본 형식과 크기를 확인해 주세요.",
+      404: "신청을 찾을 수 없어요. 목록을 새로고침해 주세요.",
+    };
+    notice.textContent = errors[error] || "처리 결과를 확인할 수 없어요. 새로고침한 뒤 상태를 확인해 주세요.";
+    notice.focus();
+  }).finally(() => {
+    if (current !== session) return;
+    busy = desk.inert = login.inert = false;
+    if (!notice.textContent) (selected ? get("title") : filter).focus();
+  });
+}
+
+function renderList() {
+  const items = entries.filter((entry) => !filter.value || entry.state === filter.value);
+  get("count").textContent = items.length ? `신청 ${items.length}건, 최근 접수순` : "해당하는 신청이 없어요.";
+  get("list").replaceChildren(...items.map((entry) => {
+    const button = document.createElement("button");
+    const info = document.createElement("small");
+    info.textContent = `${states[entry.state]} / ${date(entry.received)} / ${entry.id.slice(0, 12)}`;
+    button.append(entry.title, info);
+    button.setAttribute("aria-pressed", String(entry.id === selected?.id));
+    button.onclick = () => run((request, check) => openEntry(entry.id, request, check));
+    return button;
+  }));
+}
+
+function display(entry) {
+  selected = entry;
+  renderList();
+  get("detail").hidden = false;
+  get("title").textContent = entry.title;
+  get("summary").textContent = `${states[entry.state]} / ${entry.category} / 접수 번호 ${entry.id.slice(0, 12)}`;
+  const facts = {
+    "연결 주소": entry.url, "신청 내용": entry.description, "이메일": entry.email,
+    "희망 기간": `${entry.start} ~ ${entry.end}`,
+  };
+  if (entry.approved_start) facts["확정 기간"] = `${entry.approved_start} ~ ${entry.approved_end}`;
+  if (entry.reason) facts["반려 사유"] = entry.reason;
+  for (const [key, value] of Object.entries(facts)) {
+    const term = document.createElement("dt");
+    const definition = document.createElement("dd");
+    term.textContent = key;
+    definition.textContent = value;
+    get("facts").append(term, definition);
+  }
+  get("review").hidden = entry.state !== "received";
+  get("withdraw").hidden = !["approved", "live"].includes(entry.state);
+  approve.hidden = reject.hidden = entry.state !== "reviewing";
+  approve.querySelector("button").disabled = true;
+  const { start, end } = approve.elements;
+  start.min = end.min = date();
+  start.max = end.max = date(entry.expires - 86400000);
+  start.value = entry.start >= date() ? entry.start : date();
+  end.value = entry.end >= start.value ? entry.end : start.value;
+  get("range").textContent = `오늘부터 ${end.max}까지 게시할 수 있어요(한국 시간).`;
+  for (const item of entry.mail) {
+    const line = document.createElement("p");
+    line.textContent = `${states[item.event]} 안내 / ${mailStates[item.state]} / ${item.attempts}회`;
+    if (item.retry) {
+      const button = document.createElement("button");
+      button.className = "secondary";
+      button.textContent = states[item.event] + " 안내 재시도";
+      button.onclick = () => change("retry/" + item.event);
+      line.append(button);
+    }
+    if (!item.retry && ["failed", "unknown"].includes(item.state)) line.append(" / 재시도 종료");
+    get("mail").append(line);
+  }
+}
+
+async function openEntry(id, request, check) {
+  clearDetail();
+  const entry = await request("/" + id);
+  check();
+  display(entry);
+  try {
+    const blob = await request("/" + id + "/image");
+    check();
+    if (!["image/png", "image/jpeg"].includes(blob.type)) throw new Error();
+    const url = URL.createObjectURL(blob);
+    original.src = url;
+    try {
+      await original.decode();
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+    check();
+    if (original.naturalWidth !== original.naturalHeight * 4 || original.naturalWidth > 4096) throw new Error();
+    original.alt = entry.title;
+    original.hidden = false;
+    approve.querySelector("button").disabled = false;
+  } catch (error) {
+    check();
+    if (error === 401) throw error;
+    get("image-note").textContent = "원본을 열 수 없어 승인할 수 없어요. 잠시 뒤 신청을 다시 선택해 주세요.";
+  }
+}
+
+async function refresh(request, check) {
+  const rows = await request();
+  check();
+  entries = rows;
+  clearDetail();
+  renderList();
+  login.hidden = true;
+  desk.hidden = get("logout").hidden = false;
+}
+
+function change(action, body = "") {
+  const id = selected.id;
+  run(async (request, check) => {
+    if (action === "approve") {
+      const canvas = document.createElement("canvas");
+      // Never reuse the uploaded byte stream, even for a canvas-generated original.
+      canvas.width = original.naturalWidth === 1088 ? 1092 : 1088;
+      canvas.height = canvas.width / 4;
+      canvas.getContext("2d").drawImage(original, 0, 0, canvas.width, canvas.height);
+      const file = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+      if (!file) throw 415;
+      body.set("image", file);
+    }
+    await request("/" + id + "/" + action, body);
+    await refresh(request, check);
+    await openEntry(id, request, check);
+  });
+}
+
+for (const [value, label] of Object.entries(states)) filter.add(new Option(label, value));
+filter.onchange = () => { clearDetail(); renderList(); };
+get("refresh").onclick = () => run(refresh);
+get("logout").onclick = logout;
+window.addEventListener("pagehide", logout);
+login.onsubmit = (event) => {
+  event.preventDefault();
+  if (busy) return;
+  session = { token: get("token").value };
+  login.reset();
+  run(refresh);
+};
+get("review").onclick = () => change("review");
+get("withdraw").onclick = () => {
+  if (confirm("승인을 철회하고 게시를 중단할까요? 신청자에게 이메일로 안내합니다.")) change("withdraw");
+};
+approve.elements.start.oninput = () => { approve.elements.end.min = approve.elements.start.value || date(); };
+approve.onsubmit = (event) => {
+  event.preventDefault();
+  if (confirm("표시된 기간에 게시하고 신청자에게 승인 메일을 보낼까요?")) change("approve", new FormData(approve));
+};
+reject.elements.reason.oninput = () => reject.elements.reason.setCustomValidity("");
+reject.onsubmit = (event) => {
+  event.preventDefault();
+  const reason = reject.elements.reason;
+  if (!reason.value.trim()) {
+    reason.setCustomValidity("반려 사유를 입력해 주세요.");
+    reason.reportValidity();
+  } else if (confirm("이 사유로 반려하고 신청자에게 안내 메일을 보낼까요?")) {
+    change("reject", reason.value.trim());
+  }
+};

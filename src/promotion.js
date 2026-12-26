@@ -2,6 +2,7 @@
   "use strict";
 
   const assets = "https://linkhu.nageunelab.com/assets/";
+  const worker = "https://linkhu-promotions.nageunelab.workers.dev/";
   const categories = ["동아리", "행사", "학생 제작 서비스", "제휴", "기타"];
 
   function day(value) {
@@ -16,7 +17,7 @@
       || closed.includes(item.id) || !categories.includes(item.category)
       || typeof item.title !== "string" || !item.title.trim() || item.title.length > 16
       || typeof item.image !== "string" || !/^[a-z0-9-]{1,64}\.(png|jpe?g)$/.test(item.image)
-      || typeof item.url !== "string" || !/^https:\/\//i.test(item.url)
+      || typeof item.url !== "string" || !/^https:\/\/[^/]/i.test(item.url) || /[\s\\]/.test(item.url)
       || item.url.length > 1024 || !URL.canParse(item.url)) return false;
 
     const link = new URL(item.url);
@@ -32,15 +33,15 @@
     return items;
   }
 
-  function request(path) {
-    return fetch(assets + path, {
+  function request(path, remote) {
+    return fetch((remote ? worker : assets) + path, {
       credentials: "omit", referrerPolicy: "no-referrer", redirect: "error",
       signal: AbortSignal.timeout(5000),
     });
   }
 
   async function loadImage(item) {
-    const response = await request("promotions/" + item.image);
+    const response = await request("promotions/" + item.image, item.remote);
     if (!response.ok) return;
     const blob = await response.blob();
     if (!["image/png", "image/jpeg"].includes(blob.type) || blob.size > 2097152) return;
@@ -49,6 +50,7 @@
     img.src = URL.createObjectURL(blob);
     try {
       await img.decode();
+      if (img.naturalWidth !== 4 * img.naturalHeight || img.naturalWidth > 4096) return;
       return img;
     } finally {
       URL.revokeObjectURL(img.src);
@@ -63,13 +65,25 @@
     const { dismissedPromotions = [] } = await chrome.storage.local.get("dismissedPromotions");
     const closed = dismissedPromotions.filter(({ end }) => day(end) + 86400000 > Date.now());
     const skip = closed.map(({ id }) => id);
-    const response = await request("promotions.json");
-    if (!response.ok) return;
-    const items = await response.json();
-    if (!Array.isArray(items)) return;
     const active = (item) => eligible(item, Date.now(), skip);
-    const slides = shuffle(items.filter(active));
+    const slides = [];
+    async function collect(remote) {
+      const response = await request(remote ? "promotions" : "promotions.json", remote);
+      if (!response.ok) return;
+      const items = await response.json();
+      if (!Array.isArray(items)) return;
+      for (const item of items) {
+        if (!active(item)) continue;
+        if (remote && (!/^p-[0-9a-f]{32}$/.test(item.id) || item.image !== item.id + ".png")) continue;
+        slides.push({ ...item, remote });
+      }
+    }
+    // Give both feeds a chance in the initial shuffle without blocking on a slow origin.
+    const feeds = Promise.allSettled([collect(false), collect(true)]);
+    await Promise.race([feeds, new Promise((resolve) => setTimeout(resolve, 250))]);
+    if (!slides.length) await feeds;
     if (!slides.length) return;
+    shuffle(slides);
 
     const reduced = matchMedia("(prefers-reduced-motion: reduce)");
     let stopped = false;
@@ -217,7 +231,14 @@
     }
     document.addEventListener("visibilitychange", schedule);
     reduced.addEventListener("change", schedule);
+    const initialCount = slides.length;
     await move(1);
+    await feeds;
+    if (slides.length > initialCount) {
+      slides.push(...shuffle(slides.splice(initialCount)));
+      if (box.hidden) await move(1);
+      else schedule();
+    }
   }
 
   if (typeof module !== "undefined") module.exports = { eligible, shuffle, show };
