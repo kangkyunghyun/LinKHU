@@ -1,0 +1,423 @@
+// The public feed never reads KV or returns a receipt or status token.
+const origin = "https://linkhu.nageunelab.com";
+const maxFile = 2 * 1024 * 1024;
+const maxBody = maxFile + 32 * 1024;
+const fields = ["title", "category", "url", "description", "start", "end", "email",
+  "image", "consent", "transfer"];
+
+const day = 86400000;
+const encoder = new TextEncoder();
+const hex = (bytes) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+const random = () => hex(crypto.getRandomValues(new Uint8Array(32)));
+const digest = async (bytes) => hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+const date = (ms = Date.now()) => new Date(ms + 9 * 3600000).toISOString().slice(0, 10);
+const mailAddress = /^[a-z0-9_+%-]+(?:\.[a-z0-9_+%-]+)*@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
+const headers = {
+  "Access-Control-Allow-Origin": origin,
+  "Access-Control-Allow-Methods": "GET, POST",
+  "Access-Control-Allow-Headers": "Authorization, Content-Type",
+  "Cache-Control": "no-store",
+  "Vary": "Origin",
+  "X-Content-Type-Options": "nosniff",
+};
+
+const publicHeaders = { ...headers, "Access-Control-Allow-Origin": "*" };
+
+function reply(status, body, headersForRoute = headers) {
+  return new Response(body ? JSON.stringify(body) : null, {
+    status, headers: { ...headersForRoute, "Content-Type": "application/json" },
+  });
+}
+
+function validDate(text) {
+  const time = Date.parse(text);
+  return /^\d{4}-\d{2}-\d{2}$/.test(text) && Number.isFinite(time)
+    && new Date(time).toISOString().startsWith(text);
+}
+
+function period(start, end, expires) {
+  return typeof start === "string" && typeof end === "string" && validDate(start) && validDate(end)
+    && start >= date() && end >= start && end < date(expires);
+}
+
+function readFields(data, expires) {
+  if ([...data.keys()].length !== fields.length || !fields.every((key) => data.has(key))) return;
+  const { image, ...entry } = Object.fromEntries(data);
+  if (!(image instanceof File) || !image.size || image.size > maxFile) return;
+  for (const [key, value] of Object.entries(entry)) {
+    if (typeof value !== "string" || !value.trim() || /[\x00\u202a-\u202e\u2066-\u2069]/.test(value)
+      || (key !== "description" && /[\x01-\x1f\x7f]/.test(value))) return;
+    entry[key] = value.trim();
+  }
+  const { title, category, url, description, start, end, email, consent, transfer } = entry;
+  if (consent !== "yes" || transfer !== "yes" || title.length > 16
+    || !["동아리", "행사", "학생 제작 서비스", "제휴", "기타"].includes(category)
+    || email.length > 254 || !mailAddress.test(email)
+    || description.length > 1000 || url.length > 1024 || !/^https:\/\/[^/]/i.test(url)
+    || /[\s\\]/.test(url) || !period(start, end, expires)) return;
+  const link = new URL(url);
+  if (link.username || link.password) return;
+  return { title, category, url, description, start, end, email, consent, transfer, image };
+}
+
+// 형식과 크기는 본문에서 직접 검사한다. 게시본은 원본을 복사하지 않고 검토 후 재인코딩한다.
+function validImage(bytes, type) {
+  const view = new DataView(bytes.buffer);
+  const fits = (w, h) => w > 0 && w <= 4096 && w === h * 4;
+  if (type === "image/png" && bytes.length >= 57
+    && view.getUint32(0) === 0x89504e47 && view.getUint32(4) === 0x0d0a1a0a
+    && view.getUint32(8) === 13 && view.getUint32(12) === 0x49484452
+    && fits(view.getUint32(16), view.getUint32(20))) {
+    let hasData = false;
+    for (let pos = 33; pos + 12 <= bytes.length;) {
+      const length = view.getUint32(pos);
+      const kind = view.getUint32(pos + 4);
+      pos += 12 + length;
+      if (kind === 0x49444154 && length > 0) hasData = true;
+      if (kind === 0x49454e44) return hasData && length === 0 && pos === bytes.length;
+    }
+  }
+  if (type === "image/jpeg" && bytes.length > 16 && view.getUint16(0) === 0xffd8
+    && view.getUint16(bytes.length - 2) === 0xffd9) {
+    let frame = false;
+    for (let pos = 2; pos + 4 <= bytes.length && bytes[pos] === 255;) {
+      const marker = bytes[pos + 1];
+      const length = view.getUint16(pos + 2);
+      if (length < 2 || pos + 2 + length > bytes.length) return false;
+      if ([0xc0, 0xc1, 0xc2].includes(marker)) {
+        if (length < 11 || !fits(view.getUint16(pos + 7), view.getUint16(pos + 5))) return false;
+        frame = true;
+      }
+      pos += 2 + length;
+      if (marker === 0xda) return frame && length >= 8 && pos < bytes.length - 2;
+    }
+  }
+  return false;
+}
+
+async function readBody(request, limit) {
+  if (!request.body) return reply(400);
+  if (Number(request.headers.get("Content-Length")) > limit) return reply(413);
+  const reader = request.body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.length;
+    if (size > limit) {
+      reader.releaseLock();
+      return reply(413);
+    }
+    chunks.push(value);
+  }
+  return new Response(new Blob(chunks), {
+    headers: { "Content-Type": request.headers.get("Content-Type") },
+  });
+}
+
+async function multipart(request) {
+  if (!/^multipart\/form-data;/i.test(request.headers.get("Content-Type"))) return reply(415);
+  const body = await readBody(request, maxBody);
+  return !body.ok ? body : body.formData().catch(() => reply(400));
+}
+
+function stateOf(row) {
+  if (row.state !== "approved" || date() < row.approved_start) return row.state;
+  return date() <= row.approved_end ? "live" : "ended";
+}
+
+const labels = {
+  received: "접수", approved: "승인", rejected: "반려", withdrawn: "승인 철회",
+};
+
+function message(row, event) {
+  const lines = [`홍보 신청을 접수했습니다. 운영자가 검토한 뒤 승인 여부와 일정을 이메일로 안내합니다.`];
+  if (event === "approved") lines[0] = `홍보 신청을 승인했습니다. 게시 기간은 ${row.approved_start}부터 ${row.approved_end}까지입니다(한국 시간).`;
+  if (event === "rejected") lines[0] = `홍보 신청을 반려했습니다.\n사유\n${row.reason}`;
+  if (event === "withdrawn") lines[0] = "홍보 승인을 철회했습니다. 배너 게시를 중단합니다.";
+  lines.push(`접수 번호 ${row.id.slice(0, 12)}`, "아래 링크에서 접수 후 30일 동안 상태를 확인하세요. 다른 사람에게 공유하지 마세요.",
+    `${origin}/promote/status/#${row.token}`);
+  return lines.join("\n\n");
+}
+
+const lease = 60000;
+const retryWindow = 23 * 3600000; // Resend keeps the idempotency key for 24 hours.
+
+// An expired lease also covers a crash after Resend accepted a request.
+async function notify(env, row, event, retry = false) {
+  if (env.PROMOTIONS_ENABLED !== "true" || typeof env.RESEND_API_KEY !== "string"
+    || !/^[!-~]+$/.test(env.RESEND_API_KEY) || typeof env.MAIL_FROM !== "string" || !mailAddress.test(env.MAIL_FROM)) {
+    // No provider request. Preserve previous attempts and the entire retry window for unsent mail.
+    if (!retry) await env.DB.prepare(`UPDATE notifications SET state='failed'
+      WHERE application=? AND event=? AND state='pending'`).bind(row.id, event).run();
+    return 503;
+  }
+  const now = Date.now();
+  const claim = await env.DB.prepare(`UPDATE notifications SET state='sending', attempts=attempts+1,
+    first_attempt=coalesce(first_attempt, ?), last_attempt=?
+    WHERE application=? AND event=? AND (first_attempt IS NULL OR first_attempt>?)
+    AND ((?=0 AND state='pending') OR (?=1 AND (state IN ('failed','unknown')
+      OR (state='sending' AND last_attempt<=?) OR (state='pending' AND created<=?))))
+    AND EXISTS (SELECT 1 FROM applications WHERE id=application AND expires>?
+      AND (event='received' OR event=applications.state)) RETURNING attempts`)
+    .bind(now, now, row.id, event, now - retryWindow, Number(retry), Number(retry),
+      now - lease, now - lease, now).first();
+  if (!claim) return 409;
+  let state = "unknown";
+  let providerId = null;
+  try {
+    const response = await fetch("https://api.resend.com/emails", {
+      method: "POST", redirect: "error", signal: AbortSignal.timeout(10000),
+      headers: {
+        Authorization: `Bearer ${env.RESEND_API_KEY}`, "Content-Type": "application/json",
+        "Idempotency-Key": `promotion/${row.id}/${event}`,
+      },
+      body: JSON.stringify({
+        from: env.MAIL_FROM, to: [row.email], subject: `[LinKHU] 홍보 신청 ${labels[event]} 안내`,
+        text: message(row, event),
+      }),
+    });
+    if (response.ok) {
+      const { id } = await response.json();
+      if (typeof id === "string" && id) {
+        providerId = id;
+        state = "accepted";
+      }
+    } else if (response.status < 500 && ![408, 409].includes(response.status)) {
+      state = "failed";
+    }
+  } catch {
+    // No response is not evidence of a failed submission. Never log the payload.
+  }
+  await env.DB.prepare(`UPDATE notifications SET state=?, provider_id=?
+    WHERE application=? AND event=? AND attempts=? AND state='sending'`)
+    .bind(state, providerId, row.id, event, claim.attempts).run();
+  return 204;
+}
+
+async function apply(request, env) {
+  if (env.PROMOTIONS_ENABLED !== "true") return reply(503);
+  const form = await multipart(request);
+  if (form instanceof Response) return form;
+  const received = Date.now();
+  const expires = received + 30 * day;
+  let data;
+  try {
+    data = readFields(form, expires);
+  } catch {
+    return reply(400);
+  }
+  if (!data) return reply(400);
+  const { image, ...entry } = data;
+  const bytes = new Uint8Array(await image.arrayBuffer());
+  if (!validImage(bytes, image.type)) return reply(415);
+  const hash = await digest(bytes);
+  const fingerprint = await digest(encoder.encode(JSON.stringify([entry, hash])));
+  const existing = () => env.DB.prepare("SELECT id FROM applications WHERE fingerprint=? AND expires>?")
+    .bind(fingerprint, Date.now()).first();
+  const duplicate = await existing();
+  if (duplicate) return reply(200, duplicate);
+
+  // Avoid storing over-quota files. Recheck in the INSERT to serialize races.
+  const quota = await env.DB.prepare("SELECT count(*) AS total FROM applications WHERE email=? AND received>?")
+    .bind(entry.email, received - day).first();
+  if (quota.total >= 3) return reply(429);
+  const id = random();
+  const token = random();
+  // Unique KV keys avoid overwriting a concurrent winner or extending its expiry.
+  await env.APPLICATIONS.put(id, bytes.buffer, { expiration: Math.floor(expires / 1000) });
+  const inserted = await env.DB.prepare(`INSERT INTO applications
+    (id, fingerprint, token, received, expires, title, category, url, description, email,
+     start, end, consent, transfer, mime, original_hash)
+    SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE
+      (SELECT count(*) FROM applications WHERE email=? AND received>?) < 3
+    ON CONFLICT(fingerprint) DO NOTHING RETURNING id`)
+    .bind(id, fingerprint, token, received, expires, entry.title, entry.category, entry.url,
+      entry.description, entry.email, entry.start, entry.end, entry.consent, entry.transfer,
+      image.type, hash, entry.email, received - day).first();
+  if (!inserted) {
+    // Remove only this losing candidate. KV expiry still applies if cleanup fails.
+    try { await env.APPLICATIONS.delete(id); } catch {}
+    const winner = await existing();
+    return winner ? reply(200, winner) : reply(429);
+  }
+  await notify(env, { id, token, email: entry.email }, "received").catch(() => {});
+  return reply(201, { id });
+}
+
+async function status(request, env) {
+  const body = await readBody(request, 64);
+  if (!body.ok) return body;
+  const token = await body.text();
+  if (!/^[a-f0-9]{64}$/.test(token)) return reply(404);
+  const row = await env.DB.prepare(`SELECT substr(id,1,12) AS receipt, state, approved_start, approved_end, reason
+    FROM applications WHERE token=? AND expires>?`).bind(token, Date.now()).first();
+  if (!row) return reply(404);
+  const result = { receipt: row.receipt, state: stateOf(row) };
+  if (row.state === "approved") Object.assign(result, { start: row.approved_start, end: row.approved_end });
+  if (row.state === "rejected") result.reason = row.reason;
+  return reply(200, result);
+}
+
+// Only still, 8-bit canvas PNGs fit the public projection. Strip all ancillary
+// chunks (including EXIF and text) and bound the inflated scanlines.
+async function publication(file, originalHash) {
+  if (!(file instanceof File) || file.type !== "image/png" || file.size > 1400000) return;
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const view = new DataView(bytes.buffer);
+  if (!validImage(bytes, file.type) || ![1088, 1092].includes(view.getUint32(16))
+    || bytes[24] !== 8 || ![2, 6].includes(bytes[25]) || bytes[26] || bytes[27] || bytes[28]) return;
+  const parts = [bytes.subarray(0, 33)];
+  const compressed = [];
+  for (let pos = 33; pos < bytes.length;) {
+    const length = view.getUint32(pos);
+    const kind = view.getUint32(pos + 4);
+    if (kind === 0x49444154) compressed.push(bytes.subarray(pos + 8, pos + 8 + length));
+    else if (kind !== 0x49454e44 && !(kind & 0x20000000)) return;
+    if (!(kind & 0x20000000)) parts.push(bytes.subarray(pos, pos + length + 12));
+    pos += length + 12;
+  }
+  const stride = view.getUint32(16) * (bytes[25] === 6 ? 4 : 3) + 1;
+  const size = stride * view.getUint32(20);
+  let used = 0;
+  const raw = new Blob(compressed).stream().pipeThrough(new DecompressionStream("deflate"));
+  for await (const chunk of raw) {
+    if (used + chunk.length > size) return;
+    for (let i = (stride - used % stride) % stride; i < chunk.length; i += stride) {
+      if (chunk[i] > 4) return;
+    }
+    used += chunk.length;
+  }
+  if (used !== size) return;
+  const clean = new Uint8Array(await new Blob(parts).arrayBuffer());
+  if (await digest(clean) === originalHash || await digest(bytes) === originalHash) return;
+  let binary = "";
+  for (let i = 0; i < clean.length; i += 8192) binary += String.fromCharCode(...clean.subarray(i, i + 8192));
+  return btoa(binary);
+}
+
+function authorized(request, env) {
+  const secret = env.ADMIN_TOKEN;
+  const supplied = request.headers.get("Authorization");
+  return typeof secret === "string" && /^[a-f0-9]{64}$/.test(secret)
+    && /^Bearer [a-f0-9]{64}$/.test(supplied)
+    && crypto.subtle.timingSafeEqual(encoder.encode(supplied.slice(7)), encoder.encode(secret));
+}
+
+async function detail(env, row) {
+  const { results } = await env.DB.prepare(`SELECT event, state, attempts, first_attempt, last_attempt, created
+    FROM notifications WHERE application=? ORDER BY created`).bind(row.id).all();
+  const now = Date.now();
+  const mail = results.map(({ event, state, attempts, first_attempt, last_attempt, created }) => {
+    if (state === "sending" && last_attempt <= now - lease) state = "unknown";
+    if (state === "pending" && created <= now - lease) state = "failed";
+    const retry = (event === "received" || event === row.state) && ["failed", "unknown"].includes(state)
+      && (first_attempt === null || first_attempt > now - retryWindow);
+    return { event, state, attempts, retry };
+  });
+  const { token, original_hash, ...visible } = row;
+  return reply(200, { ...visible, state: stateOf(row), mail });
+}
+
+async function admin(request, env, match) {
+  if (!authorized(request, env)) return reply(401);
+  const [, id, action, retry] = match;
+  const read = !action || action === "image";
+  if (request.method !== (read ? "GET" : "POST")) return reply(405);
+  const db = env.DB;
+  if (!id) {
+    const { results } = await db.prepare(`SELECT id, received, title, category, state, approved_start, approved_end
+      FROM applications WHERE expires>? ORDER BY received DESC`).bind(Date.now()).all();
+    return reply(200, results.map((row) => ({ ...row, state: stateOf(row) })));
+  }
+  const row = await db.prepare(`SELECT id, received, expires, title, category, url, description, email,
+    start, end, approved_start, approved_end, state, reason, mime, original_hash, token
+    FROM applications WHERE id=? AND expires>?`).bind(id, Date.now()).first();
+  if (!row) return reply(404);
+  if (!action) return detail(env, row);
+  if (action === "image") {
+    const image = await env.APPLICATIONS.get(id, "arrayBuffer");
+    return image ? new Response(image, { headers: { ...headers, "Content-Type": row.mime } }) : reply(404);
+  }
+  if (retry) return reply(await notify(env, row, retry, true));
+
+  const next = { review: "reviewing", approve: "approved", reject: "rejected", withdraw: "withdrawn" }[action];
+  const expected = action === "review" ? "received" : action === "withdraw" ? "approved" : "reviewing";
+  if (row.state !== expected || stateOf(row) === "ended") return reply(409);
+  let image = null;
+  let publicId = null;
+  if (action === "approve") {
+    const form = await multipart(request);
+    if (form instanceof Response) return form;
+    if ([...form.keys()].length !== 3 || !form.has("start") || !form.has("end")) return reply(400);
+    image = await publication(form.get("image"), row.original_hash).catch(() => null);
+    if (!image) return reply(415);
+    if (!period(form.get("start"), form.get("end"), row.expires)) return reply(400);
+    row.approved_start = form.get("start");
+    row.approved_end = form.get("end");
+    publicId = "p-" + random().slice(0, 32);
+  }
+  if (action === "reject") {
+    const body = await readBody(request, 2048);
+    if (!body.ok) return body;
+    const reason = (await body.text()).trim();
+    if (!reason || reason.length > 300 || /[\x00-\x1f\x7f\u2028\u2029\u202a-\u202e\u2066-\u2069]/.test(reason)) return reply(400);
+    row.reason = reason;
+  }
+  const changed = await db.prepare(`UPDATE applications SET state=?, approved_start=?, approved_end=?,
+    reason=?, public_id=?, publication=? WHERE id=? AND state=? AND expires>?
+    AND (state!='approved' OR approved_end>=date('now', '+9 hours')) RETURNING id`)
+    .bind(next, row.approved_start, row.approved_end, row.reason, publicId, image, id, expected, Date.now()).first();
+  if (!changed) return reply(409);
+  if (next !== "reviewing") await notify(env, row, next).catch(() => {});
+  return reply(204);
+}
+
+async function published(request, env, id) {
+  if (request.method !== "GET") return reply(405, null, publicHeaders);
+  const active = "state='approved' AND expires>? AND ? BETWEEN approved_start AND approved_end";
+  if (!id) {
+    const { results } = await env.DB.prepare(`SELECT public_id AS id, public_id || '.png' AS image,
+      title, category, url, approved_start AS start, approved_end AS end FROM applications WHERE ${active}`)
+      .bind(Date.now(), date()).all();
+    return reply(200, results, publicHeaders);
+  }
+  const row = await env.DB.prepare(`SELECT publication FROM applications WHERE ${active} AND public_id=?`)
+    .bind(Date.now(), date(), id).first();
+  if (!row) return reply(404, null, publicHeaders);
+  const binary = atob(row.publication);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new Response(bytes, {
+    headers: { ...publicHeaders, "Content-Type": "image/png" },
+  });
+}
+
+export default {
+  async scheduled(controller, env) {
+    await env.DB.prepare("DELETE FROM applications WHERE expires<=?").bind(Date.now()).run();
+  },
+
+  async fetch(request, env) {
+    try {
+      const { pathname, search } = new URL(request.url);
+      if (search) return reply(404);
+      const feed = pathname.match(/^\/promotions(?:\/(p-[0-9a-f]{32})\.png)?$/);
+      if (feed) return await published(request, env, feed[1]);
+      if (request.headers.get("Origin") !== origin) return new Response(null, { status: 403 });
+      const route = pathname.match(/^\/admin(?:\/([a-f0-9]{64})(?:\/(image|review|approve|reject|withdraw|retry\/(received|approved|rejected|withdrawn)))?)?$/);
+      if (!route && !["/applications", "/status"].includes(pathname)) return reply(404);
+      if (request.method === "OPTIONS") return reply(204);
+      if (route) return await admin(request, env, route);
+      if (request.method !== "POST") return reply(405);
+      const { success } = await env.RATE_LIMITER.limit({
+        key: pathname + ":" + (request.headers.get("CF-Connecting-IP") || "unknown"),
+      });
+      if (!success) return reply(429);
+      return pathname === "/status" ? await status(request, env) : await apply(request, env);
+    } catch {
+      return reply(503);
+    }
+  },
+};

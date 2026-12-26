@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex">
+  <title>홍보 신청 | LinKHU</title>
+  <link rel="icon" href="../assets/linkhu-icon.png">
+  <link rel="stylesheet" href="../landing.css">
+  <link rel="stylesheet" href="promote.css">
+  <script src="../theme.js"></script>
+  <script src="promote.js" defer></script>
+</head>
+<body>
+  <header>
+    <a href="../"><img src="../assets/linkhu-icon.png" width="28" height="28" alt="">LinKHU</a>
+    <a href="../">홈페이지로 돌아가기</a>
+  </header>
+  <main>
+    <h1>홍보 신청</h1>
+    <p id="preparing">홍보 신청 접수를 준비하고 있어요. 지금은 배너를 미리 볼 수만 있고 입력한 내용과 파일은 전송되지 않아요.</p>
+    <p id="instructions" hidden>경희대 구성원에게 알리고 싶은 소식을 보내 주세요.<br>운영자가 검토한 뒤 팝업 하단에 홍보 또는 제휴 광고로 표시해요. 게재 여부와 일정은 이메일로 알려 드려요.</p>
+    <noscript>신청하려면 자바스크립트를 켜 주세요.</noscript>
+    <form data-open="false" method="post" enctype="multipart/form-data">
+      <fieldset disabled>
+        <legend>홍보할 소식</legend>
+        <label>분류
+          <select name="category" required>
+            <option value="">선택해 주세요</option>
+            <option>동아리</option><option>행사</option><option>학생 제작 서비스</option><option>제휴</option><option>기타</option>
+          </select>
+        </label>
+        <label>제목 <small>이미지 대체 텍스트, 최대 16자</small>
+          <input name="title" maxlength="16" placeholder="예) 사진 동아리 신입 모집" required>
+        </label>
+        <label>배너를 누르면 열릴 주소
+          <input type="url" name="url" maxlength="1024" placeholder="https://" required>
+        </label>
+        <label>배너 이미지
+          <small>가로 4 대 세로 1, 권장 1088 × 272px, 가로 최대 4096px, PNG 또는 JPEG 한 장, 최대 2MB</small>
+          <input name="image" type="file" accept="image/png,image/jpeg" required>
+        </label>
+        <p id="image-error" role="alert"></p>
+        <aside aria-label="팝업 미리보기">
+          <h2>팝업 미리보기</h2>
+          <div class="sample">
+            <div class="picture"><span>이미지를 선택해 주세요</span><img alt="선택한 배너" hidden></div>
+          </div>
+          <p>팝업에는 이미지만 보여요. 제휴 배너는 이미지에 ‘광고’를 표시해 주세요.</p>
+          <p>게시 기간에 제목, 분류, 이미지, 연결 주소와 일정이 공개돼요. 개인정보가 들어간 이미지나 주소는 보내지 마세요.</p>
+        </aside>
+        <h2>검토에 필요한 정보</h2>
+        <label>신청 내용 <small>최대 1,000자</small>
+          <textarea name="description" maxlength="1000" rows="4" placeholder="주최하는 곳과 홍보 대상, 활동 내용을 적어 주세요." required></textarea>
+        </label>
+        <p>오늘부터 30일 안에 게시가 끝나는 기간을 선택해 주세요. 시작일과 종료일 모두 포함해요(한국 시간).</p>
+        <div class="dates">
+          <label>희망 시작일<input type="date" name="start" required></label>
+          <label>희망 종료일<input type="date" name="end" required></label>
+        </div>
+        <label>연락받을 이메일<input name="email" type="email" maxlength="254" autocomplete="email" required></label>
+        <h2>신청 전 확인</h2>
+        <p>나그네랩은 검토와 답변을 위해 이메일, 입력 내용과 파일을 접수 후 30일간 보관합니다. 파일에 위치 정보 등이 남아 있을 수 있으니 미리 지워 주세요. 직접 게시할 권리가 있는 자료만 보내 주세요.</p>
+        <label class="check"><input type="checkbox" name="consent" value="yes" required>개인정보 수집과 이용, 승인된 홍보물 공개에 동의합니다.</label>
+        <p>제출 시 신청 자료를 Cloudflare, Inc.의 해외 서버로 전송합니다. 접수와 검토 결과를 알릴 때 Plus Five Five, Inc.(Resend, 미국)에 이메일 주소와 접수 번호, 상태 링크, 일정 또는 사유를 전송합니다. 메일과 발송 로그는 발송일부터 30일간 보관됩니다. 두 동의 모두 거부할 수 있으며 거부하면 홍보 신청만 제한됩니다. <a href="../privacy/#promotion-notice" target="_blank" rel="noopener noreferrer">개인정보 처리방침 및 국외 이전 안내 (새 창)</a></p>
+        <label class="check"><input type="checkbox" name="transfer" value="yes" required>신청 자료와 안내 메일의 국외 이전에 동의합니다.</label>
+        <button type="submit" disabled>접수 준비 중</button>
+      </fieldset>
+      <p id="result" role="status" tabindex="-1"></p>
+    </form>
+  </main>
+</body>
+</html>

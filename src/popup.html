@@ -60,6 +60,14 @@
 
       <div id="grid-container" class="grid-container"></div>
 
+      <div id="promotion-status" role="status"></div>
+      <aside id="promotion" data-enabled="false" aria-label="LinKHU 홍보" hidden>
+        <button id="promotion-toggle" type="button" hidden>자동 넘김 멈추기</button>
+        <a id="promotion-link" target="_blank" rel="noopener noreferrer" draggable="false"
+           aria-keyshortcuts="ArrowLeft ArrowRight"></a>
+        <button id="promotion-dismiss" type="button" aria-label="이 홍보 닫기">×</button>
+      </aside>
+
       <footer class="popup-footer">
         <a
           id="homepage-link"
@@ -67,7 +75,7 @@
           href="https://linkhu.nageunelab.com/"
           >홈페이지</a
         >
-        <span class="footer-divider" aria-hidden="true">·</span>
+        <a class="footer-link" id="promote-link" href="https://linkhu.nageunelab.com/promote/" target="_blank" rel="noopener noreferrer">홍보신청</a>
         <button id="feedback-toggle" class="footer-link" type="button">
           문의하기
         </button>
@@ -108,6 +116,7 @@
     <script src="shared.js"></script>
     <script src="version.js"></script>
     <script src="feedback.js"></script>
+    <script src="promotion.js"></script>
     <script src="popup.js"></script>
   </body>
 </html>
