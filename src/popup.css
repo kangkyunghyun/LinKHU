@@ -7,7 +7,7 @@ body {
 }
 
 .container {
-  padding: var(--space-20);
+  padding: var(--space-20) var(--space-20) var(--space-12);
 }
 
 header {
