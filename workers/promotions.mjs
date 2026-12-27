@@ -3,7 +3,7 @@ const origin = "https://linkhu.nageunelab.com";
 const maxFile = 2 * 1024 * 1024;
 const maxBody = maxFile + 32 * 1024;
 const fields = ["title", "category", "url", "description", "start", "end", "email",
-  "image", "consent", "transfer"];
+  "image", "consent", "transfer", "policy"];
 
 const day = 86400000;
 const encoder = new TextEncoder();
@@ -57,7 +57,7 @@ function readFields(data, expires) {
     || /[\s\\]/.test(url) || !period(start, end, expires)) return;
   const link = new URL(url);
   if (link.username || link.password) return;
-  return { title, category, url, description, start, end, email, consent, transfer, image };
+  return { title, category, url, description, start, end, email, consent, transfer, image, policy: entry.policy };
 }
 
 // 형식과 크기는 본문에서 직접 검사한다. 게시본은 원본을 복사하지 않고 검토 후 재인코딩한다.
@@ -122,9 +122,10 @@ async function multipart(request) {
   return !body.ok ? body : body.formData().catch(() => reply(400));
 }
 
-function stateOf(row) {
+function stateOf(row, env) {
   if (row.state !== "approved" || date() < row.approved_start) return row.state;
-  return date() <= row.approved_end ? "live" : "ended";
+  if (date() > row.approved_end) return "ended";
+  return env.PUBLIC_FEED_ENABLED === "true" ? "live" : "approved";
 }
 
 const labels = {
@@ -132,8 +133,8 @@ const labels = {
 };
 
 function message(row, event) {
-  const lines = [`홍보 신청을 접수했습니다. 운영자가 검토한 뒤 승인 여부와 일정을 이메일로 안내합니다.`];
-  if (event === "approved") lines[0] = `홍보 신청을 승인했습니다. 게시 기간은 ${row.approved_start}부터 ${row.approved_end}까지입니다(한국 시간).`;
+  const lines = [`홍보 신청을 접수했습니다. 운영자가 검토한 뒤 결과를 이메일로 안내합니다.`];
+  if (event === "approved") lines[0] = `홍보 신청을 승인했습니다. 승인 기간은 ${row.approved_start}부터 ${row.approved_end}까지입니다(한국 시간). 외부 배너를 지원하는 확장 버전에서만 표시할 수 있으며 실제 노출은 보장되지 않습니다.`;
   if (event === "rejected") lines[0] = `홍보 신청을 반려했습니다.\n사유\n${row.reason}`;
   if (event === "withdrawn") lines[0] = "홍보 승인을 철회했습니다. 배너 게시를 중단합니다.";
   lines.push(`접수 번호 ${row.id.slice(0, 12)}`, "아래 링크에서 접수 후 30일 동안 상태를 확인하세요. 다른 사람에게 공유하지 마세요.",
@@ -144,10 +145,16 @@ function message(row, event) {
 const lease = 60000;
 const retryWindow = 23 * 3600000; // Resend keeps the idempotency key for 24 hours.
 
+function mailEnabled(env) {
+  const policy = env.PROMOTIONS_POLICY_DATE;
+  return env.PROMOTIONS_ENABLED === "true" && typeof policy === "string" && validDate(policy) && policy <= date()
+    && typeof env.RESEND_API_KEY === "string"
+    && /^[!-~]+$/.test(env.RESEND_API_KEY) && typeof env.MAIL_FROM === "string" && mailAddress.test(env.MAIL_FROM);
+}
+
 // An expired lease also covers a crash after Resend accepted a request.
 async function notify(env, row, event, retry = false) {
-  if (env.PROMOTIONS_ENABLED !== "true" || typeof env.RESEND_API_KEY !== "string"
-    || !/^[!-~]+$/.test(env.RESEND_API_KEY) || typeof env.MAIL_FROM !== "string" || !mailAddress.test(env.MAIL_FROM)) {
+  if (!mailEnabled(env)) {
     // No provider request. Preserve previous attempts and the entire retry window for unsent mail.
     if (!retry) await env.DB.prepare(`UPDATE notifications SET state='failed'
       WHERE application=? AND event=? AND state='pending'`).bind(row.id, event).run();
@@ -197,9 +204,11 @@ async function notify(env, row, event, retry = false) {
 }
 
 async function apply(request, env) {
-  if (env.PROMOTIONS_ENABLED !== "true") return reply(503);
+  const policy = env.PROMOTIONS_POLICY_DATE;
+  if (!mailEnabled(env) || typeof env.ADMIN_TOKEN !== "string" || !/^[a-f0-9]{64}$/.test(env.ADMIN_TOKEN)) return reply(503);
   const form = await multipart(request);
   if (form instanceof Response) return form;
+  if (form.get("policy") !== policy) return reply(409);
   const received = Date.now();
   const expires = received + 30 * day;
   let data;
@@ -229,13 +238,13 @@ async function apply(request, env) {
   await env.APPLICATIONS.put(id, bytes.buffer, { expiration: Math.floor(expires / 1000) });
   const inserted = await env.DB.prepare(`INSERT INTO applications
     (id, fingerprint, token, received, expires, title, category, url, description, email,
-     start, end, consent, transfer, mime, original_hash)
-    SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE
+     start, end, consent, transfer, mime, original_hash, policy)
+    SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE
       (SELECT count(*) FROM applications WHERE email=? AND received>?) < 3
     ON CONFLICT(fingerprint) DO NOTHING RETURNING id`)
     .bind(id, fingerprint, token, received, expires, entry.title, entry.category, entry.url,
       entry.description, entry.email, entry.start, entry.end, entry.consent, entry.transfer,
-      image.type, hash, entry.email, received - day).first();
+      image.type, hash, policy, entry.email, received - day).first();
   if (!inserted) {
     // Remove only this losing candidate. KV expiry still applies if cleanup fails.
     try { await env.APPLICATIONS.delete(id); } catch {}
@@ -254,7 +263,7 @@ async function status(request, env) {
   const row = await env.DB.prepare(`SELECT substr(id,1,12) AS receipt, state, approved_start, approved_end, reason
     FROM applications WHERE token=? AND expires>?`).bind(token, Date.now()).first();
   if (!row) return reply(404);
-  const result = { receipt: row.receipt, state: stateOf(row) };
+  const result = { receipt: row.receipt, state: stateOf(row, env) };
   if (row.state === "approved") Object.assign(result, { start: row.approved_start, end: row.approved_end });
   if (row.state === "rejected") result.reason = row.reason;
   return reply(200, result);
@@ -317,7 +326,7 @@ async function detail(env, row) {
     return { event, state, attempts, retry };
   });
   const { token, original_hash, ...visible } = row;
-  return reply(200, { ...visible, state: stateOf(row), mail });
+  return reply(200, { ...visible, state: stateOf(row, env), mail });
 }
 
 async function admin(request, env, match) {
@@ -329,7 +338,7 @@ async function admin(request, env, match) {
   if (!id) {
     const { results } = await db.prepare(`SELECT id, received, title, category, state, approved_start, approved_end
       FROM applications WHERE expires>? ORDER BY received DESC`).bind(Date.now()).all();
-    return reply(200, results.map((row) => ({ ...row, state: stateOf(row) })));
+    return reply(200, results.map((row) => ({ ...row, state: stateOf(row, env) })));
   }
   const row = await db.prepare(`SELECT id, received, expires, title, category, url, description, email,
     start, end, approved_start, approved_end, state, reason, mime, original_hash, token
@@ -344,7 +353,7 @@ async function admin(request, env, match) {
 
   const next = { review: "reviewing", approve: "approved", reject: "rejected", withdraw: "withdrawn" }[action];
   const expected = action === "review" ? "received" : action === "withdraw" ? "approved" : "reviewing";
-  if (row.state !== expected || stateOf(row) === "ended") return reply(409);
+  if (row.state !== expected || stateOf(row, env) === "ended") return reply(409);
   let image = null;
   let publicId = null;
   if (action === "approve") {
@@ -376,6 +385,7 @@ async function admin(request, env, match) {
 
 async function published(request, env, id) {
   if (request.method !== "GET") return reply(405, null, publicHeaders);
+  if (env.PUBLIC_FEED_ENABLED !== "true") return reply(id ? 404 : 200, id ? null : [], publicHeaders);
   const active = "state='approved' AND expires>? AND ? BETWEEN approved_start AND approved_end";
   if (!id) {
     const { results } = await env.DB.prepare(`SELECT public_id AS id, public_id || '.png' AS image,

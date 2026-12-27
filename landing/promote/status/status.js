@@ -16,7 +16,8 @@ async function show() {
   const entry = await (await api("status", token)).json();
   if (!active) return;
   const descriptions = {
-    received: "운영자가 검토한 뒤 승인 여부와 일정을 이메일로 안내해요.",
+    received: "운영자가 검토한 뒤 결과를 이메일로 안내해요.",
+    approved: `승인 기간 ${entry.start} ~ ${entry.end} (한국 시간). 승인이 팝업 노출을 보장하지는 않아요.`,
     reviewing: "운영자가 신청 내용을 검토하고 있어요.",
     rejected: "반려 사유\n" + entry.reason,
     withdrawn: "승인이 철회되어 배너가 표시되지 않아요.",

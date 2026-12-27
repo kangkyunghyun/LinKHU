@@ -1,5 +1,5 @@
 export const states = {
-  received: "접수", reviewing: "검토 중", approved: "승인", live: "게시 중", ended: "게시 종료",
+  received: "접수", reviewing: "검토 중", approved: "승인", live: "게시 중", ended: "승인 기간 종료",
   rejected: "반려", withdrawn: "승인 철회",
 };
 

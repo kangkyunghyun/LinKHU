@@ -14,6 +14,7 @@ CREATE TABLE applications (
   end TEXT NOT NULL,
   consent TEXT NOT NULL CHECK (consent = 'yes'),
   transfer TEXT NOT NULL CHECK (transfer = 'yes'),
+  policy TEXT NOT NULL,
   mime TEXT NOT NULL,
   original_hash TEXT NOT NULL,
   state TEXT NOT NULL DEFAULT 'received'

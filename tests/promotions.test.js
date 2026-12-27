@@ -75,7 +75,7 @@ function application(changes = {}) {
     title: item.title, category: item.category, url: item.url, description: "소개",
     start: today(), end: today(9), email: "a@example.org",
     image: new Blob([Buffer.from(png, "base64")], { type: "image/png" }),
-    consent: "yes", transfer: "yes", ...changes,
+    consent: "yes", transfer: "yes", policy: testPolicy, ...changes,
   };
   for (const [key, value] of Object.entries(values)) data.append(key, value);
   return data;
@@ -90,12 +90,13 @@ async function send(body, env, method = "POST", source = origin) {
 }
 
 const allow = { limit: async () => ({ success: true }) };
+const testPolicy = "2000-01-01";
 
 const day = 86400000;
 const today = (offset = 0) => new Date(Date.now() + 9 * 3600000 + offset * day).toISOString().slice(0, 10);
 
-test("no public read, other origins, bad files, bad fields or excessive requests", async () => {
-  const env = { RATE_LIMITER: allow, PROMOTIONS_ENABLED: "true" };
+test("no public read, other origins, bad files, bad fields or excessive requests", async (t) => {
+  const { env } = await fixture(t);
   assert.equal((await send(null, env, "OPTIONS")).status, 204);
   assert.equal((await send(null, env, "GET")).status, 405);
   const denied = await send(application(), env, "POST", origin + ".example.org");
@@ -187,11 +188,29 @@ test("promotion applications only submit after explicit activation", async () =>
   assert.match(html, /form-action 'none'/);
   assert.match(html, /<fieldset disabled>/);
   assert.match(html, /<button type="submit" disabled>/);
+  assert.match(html, /<form data-open="(?:true|false)"/);
+  if (html.includes('data-open="true"')) {
+    const notice = fs.readFileSync(path.join(dir, "../privacy/index.html"), "utf8");
+    const effective = html.match(/name="policy" value="(\d{4}-\d{2}-\d{2})"/)[1];
+    assert.ok(notice.includes(`id="promotion-notice" data-effective="${effective}"`));
+    for (const provider of ["cloudflare", "resend"]) {
+      const terms = html.match(new RegExp(`id="${provider}-terms">([^<]+)</span>`))[1].trim();
+      assert.ok(terms && notice.includes(terms));
+    }
+  }
+  for (const name of ["consent", "transfer"]) {
+    assert.ok(html.includes(`name="${name}" value="yes" required`));
+  }
   const source = fs.readFileSync(path.join(dir, "promote.js"), "utf8");
-  for (const open of [undefined, "false", "true"]) {
+  for (const [open, effective, transfer, enabled] of [
+    [undefined, testPolicy, "notice", false], ["false", testPolicy, "notice", false],
+    ["true", undefined, "notice", false], ["true", today(1), "notice", false],
+    ["true", "2000-02-31", "notice", false], ["true", today(), "", false],
+    ["true", today(), "notice", true],
+  ]) {
     const field = { value: "", setCustomValidity() {}, addEventListener() {} };
     const parts = { fieldset: { disabled: true }, button: { disabled: true }, ".picture img": {} };
-    const elements = { image: field, title: field, url: field, description: field, start: {}, end: {} };
+    const elements = { policy: { value: effective }, image: field, title: field, url: field, description: field, start: {}, end: {} };
     const listeners = {};
     const form = {
       dataset: { open }, elements,
@@ -200,17 +219,23 @@ test("promotion applications only submit after explicit activation", async () =>
       reportValidity: () => true,
     };
     let calls = 0;
+    const ids = { "cloudflare-terms": { textContent: "notice" }, "resend-terms": { textContent: transfer } };
     require("node:vm").runInNewContext(source, {
-      document: { querySelector: () => form, getElementById: () => ({ focus() {} }) },
+      document: { querySelector: () => form, getElementById: (id) => ids[id] ??= { focus() {} } },
       FormData: class {}, URL, AbortSignal,
       fetch: async () => { calls++; return { status: 429 }; },
     });
     assert.equal(parts.fieldset.disabled, false);
-    assert.equal(parts.button.disabled, open !== "true");
+    assert.equal(parts.button.disabled, !enabled);
+    assert.equal(calls, 0);
     let prevented = false;
     await listeners.submit({ preventDefault() { prevented = true; } });
     assert.equal(prevented, true);
-    assert.equal(calls, open === "true" ? 1 : 0);
+    assert.equal(calls, Number(enabled));
+    if (enabled) {
+      assert.match(ids.result.textContent, /한도/);
+      assert.equal(parts.button.textContent, "홍보 신청 보내기");
+    }
   }
 });
 
@@ -241,6 +266,7 @@ async function fixture(t) {
       put: (key, value, options) => originals.set(key, { value, options }),
     },
     RATE_LIMITER: allow, ADMIN_TOKEN: randomBytes(32).toString("hex"),
+    PROMOTIONS_POLICY_DATE: testPolicy,
     PROMOTIONS_ENABLED: "true", MAIL_FROM: "test@example.org", RESEND_API_KEY: "local-test",
   };
   crypto.subtle.timingSafeEqual = timingSafeEqual;
@@ -283,6 +309,25 @@ function approval(start = today(), end = today(29), image) {
   ], { type: "image/png" }));
   return data;
 }
+
+test("require an effective matching policy and review and mail settings before storage", async (t) => {
+  const { env, db, originals, mail } = await fixture(t);
+  for (const change of [
+    { PROMOTIONS_POLICY_DATE: undefined }, { PROMOTIONS_POLICY_DATE: today(1) },
+    { PROMOTIONS_POLICY_DATE: "2000-02-31" }, { ADMIN_TOKEN: undefined },
+    { RESEND_API_KEY: undefined }, { MAIL_FROM: "" },
+  ]) assert.equal((await send(application(), { ...env, ...change })).status, 503);
+  const obsolete = application();
+  obsolete.delete("policy");
+  assert.equal((await send(obsolete, env)).status, 409);
+  assert.equal((await send(application({ policy: today(-1) }), env)).status, 409);
+  assert.equal(originals.size, 0);
+  assert.equal(mail.length, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM applications").get().n, 0);
+  env.PROMOTIONS_POLICY_DATE = today();
+  assert.equal((await send(application({ policy: today() }), env)).status, 201);
+  assert.equal(db.prepare("SELECT policy FROM applications").get().policy, today());
+});
 
 test("concurrent duplicates, failed storage, disabled intake and daily recipient limit", async (t) => {
   const { originals, env, db, mail } = await fixture(t);
@@ -402,6 +447,11 @@ test("approval serves a public projection to the real popup, withdrawal removes 
   assert.deepEqual(race.map((r) => r.status).sort(), [204, 409]);
   assert.equal(mail.length, 2);
   assert.ok(mail[1].text.includes(today(29)));
+  assert.match(mail[1].text, /노출은 보장되지/);
+  assert.deepEqual(await (await feed()).json(), []);
+  assert.equal((await (await call("status", token, null)).json()).state, "approved");
+  assert.equal((await (await call(path)).json()).state, "approved");
+  env.PUBLIC_FEED_ENABLED = "true";
   const response = await feed();
   assert.equal(response.headers.get("Access-Control-Allow-Origin"), "*");
   const [entry] = await response.json();
@@ -409,6 +459,9 @@ test("approval serves a public projection to the real popup, withdrawal removes 
   assert.notEqual(entry.id, id);
   assert.equal((await call("status", entry.id, null)).status, 404);
   const image = "promotions/" + entry.image;
+  env.PUBLIC_FEED_ENABLED = "false";
+  assert.equal((await call(image)).status, 404);
+  env.PUBLIC_FEED_ENABLED = "true";
   const bytes = Buffer.from(await (await call(image, undefined, null, null)).arrayBuffer());
   assert.ok(!bytes.includes("private metadata"));
   assert.notEqual(bytes.toString("base64"), png);
@@ -447,6 +500,7 @@ test("approval serves a public projection to the real popup, withdrawal removes 
 
 test("KST reservation, automatic expiry and scheduled cleanup protect every view", async (t) => {
   const { env, call, worker, db, mail } = await fixture(t);
+  env.PUBLIC_FEED_ENABLED = "true";
   const now = Date.parse("2030-01-01T14:59:59Z");
   t.mock.method(Date, "now", () => now);
   const { id } = await (await send(application(), env)).json();
@@ -502,7 +556,12 @@ test("private Pages views do not persist credentials, render user HTML or enable
   }
   const policy = fs.readFileSync(path.join(__dirname, "../landing/privacy/index.html"), "utf8");
   assert.match(policy, /Resend/);
-  assert.match(policy, /발송일부터 30일간/);
+  assert.match(policy, /id="promotion-notice"/);
+  const applicationPage = fs.readFileSync(path.join(__dirname, "../landing/promote/index.html"), "utf8");
+  for (const item of ["sar@cloudflare.com", "support@resend.com", "발송일부터", "접수 후 30일", "동의 철회"]) {
+    assert.ok(policy.includes(item));
+    assert.ok(applicationPage.includes(item));
+  }
 });
 
 test("invite uses one accessible inline image and popup theme tokens", () => {
@@ -580,7 +639,9 @@ test("external entries cannot impersonate the invite or displace it with a broke
 test("disabled or incomplete mail settings consume no attempts and allow recovery a day later", async (t) => {
   const { env, db, call, remote } = await fixture(t);
   const { MAIL_FROM, RESEND_API_KEY } = env;
-  delete env.RESEND_API_KEY;
+  // The provider configuration can disappear after the application has been committed.
+  const put = env.APPLICATIONS.put;
+  env.APPLICATIONS.put = (...args) => { delete env.RESEND_API_KEY; return put(...args); };
   const { id } = await (await send(application(), env)).json();
   const path = "admin/" + id;
   const retry = (event) => call(path + "/retry/" + event, "");
@@ -619,6 +680,7 @@ test("disabled or incomplete mail settings consume no attempts and allow recover
 
 test("withdrawal rechecks the KST day in SQL when the worker still sees the previous day", async (t) => {
   const { env, db, call, mail } = await fixture(t);
+  env.PUBLIC_FEED_ENABLED = "true";
   const previous = Date.now() - day;
   t.mock.method(Date, "now", () => previous);
   const { id } = await (await send(application(), env)).json();

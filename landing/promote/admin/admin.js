@@ -135,7 +135,7 @@ function display(entry) {
     start.value = entry.start >= today ? entry.start : today;
     end.min = start.value;
     end.value = entry.end >= start.value ? entry.end : start.value;
-    get("range").textContent = `오늘부터 ${last}까지 게시할 수 있어요(한국 시간).`;
+    get("range").textContent = `오늘부터 ${last}까지 승인할 수 있어요(한국 시간).`;
   }
   for (const item of entry.mail) {
     const line = document.createElement("p");
@@ -236,7 +236,7 @@ approve.onsubmit = (event) => {
     get("expired").hidden = false;
     return;
   }
-  if (confirm("표시된 기간에 게시하고 신청자에게 승인 메일을 보낼까요?")) change("approve", new FormData(approve));
+  if (confirm("표시된 기간으로 승인하고 신청자에게 승인 메일을 보낼까요?")) change("approve", new FormData(approve));
 };
 reject.elements.reason.oninput = () => reject.elements.reason.setCustomValidity("");
 reject.onsubmit = (event) => {

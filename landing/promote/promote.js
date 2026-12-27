@@ -1,7 +1,6 @@
 "use strict";
 
 const form = document.querySelector("form");
-const accepting = form.dataset.open === "true";
 const fields = form.elements;
 const section = form.querySelector("fieldset");
 const result = document.getElementById("result");
@@ -61,7 +60,7 @@ fields.image.addEventListener("change", checkImage);
 form.addEventListener("input", update);
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (!accepting) return;
+  if (!accepting || section.hidden) return;
   update();
   if (section.disabled || !form.reportValidity()) return;
   const body = new FormData(form);
@@ -75,14 +74,19 @@ form.addEventListener("submit", async (event) => {
     });
     if (response.status === 429) {
       result.textContent = "신청 한도에 도달했어요. 1분 뒤 다시 시도해 주세요. 같은 이메일로는 24시간에 3건까지 신청할 수 있어요.";
+    } else if (response.status === 409) {
+      result.textContent = "개인정보 처리방침이 바뀌었어요. 페이지를 새로고침하고 변경된 내용을 확인한 뒤 다시 신청해 주세요.";
     } else if ([400, 413, 415].includes(response.status)) {
       result.textContent = "입력한 주소, 날짜, 이메일과 이미지 형식 및 크기를 확인해 주세요.";
     } else if (response.ok) {
       const { id } = await response.json();
       if (!/^[a-f0-9]{64}$/.test(id)) throw new Error();
       form.reset();
+      preview.removeAttribute("src");
+      preview.alt = "";
+      document.getElementById("instructions").hidden = true;
       section.hidden = true;
-      result.textContent = "신청을 접수했습니다. 운영자가 검토한 뒤 승인 여부와 게시 일정을 이메일로 안내해요. 접수 메일의 전용 링크에서 상태를 확인할 수 있어요. 접수 번호 " + id.slice(0, 12);
+      result.textContent = "신청을 접수했습니다. 접수 번호 " + id.slice(0, 12) + " (보관해 주세요). 접수 메일의 전용 링크에서 상태를 확인할 수 있어요. 메일이 늦어지면 스팸함도 확인해 주세요. 검토 결과는 이메일로 알려 드려요.";
     } else {
       throw new Error();
     }
@@ -97,7 +101,13 @@ form.addEventListener("submit", async (event) => {
 
 update();
 section.disabled = false;
+const policy = fields.policy?.value;
+const accepting = form.dataset.open === "true" && /^\d{4}-\d{2}-\d{2}$/.test(policy)
+  && Number.isFinite(Date.parse(policy)) && new Date(policy).toISOString().startsWith(policy)
+  && policy <= fields.start.min && document.getElementById("cloudflare-terms")?.textContent.trim()
+  && document.getElementById("resend-terms")?.textContent.trim();
 if (accepting) {
+  document.getElementById("agreements").hidden = false;
   document.getElementById("preparing").hidden = true;
   document.getElementById("instructions").hidden = false;
   submit.disabled = false;
