@@ -9,11 +9,17 @@
     url: "https://linkhu.nageunelab.com/promote/",
   };
 
+  const kstOffset = 9 * 3600000;
+
+  function today() {
+    return new Date(Date.now() + kstOffset).toISOString().slice(0, 10);
+  }
+
   function day(value) {
     if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return NaN;
     const ms = Date.parse(value);
     return Number.isFinite(ms) && new Date(ms).toISOString().startsWith(value)
-      ? ms - 9 * 3600000 : NaN;
+      ? ms - kstOffset : NaN;
   }
 
   function eligible(item, now, closed) {
@@ -72,8 +78,8 @@
     const toggle = document.getElementById("promotion-toggle");
     const dismiss = document.getElementById("promotion-dismiss");
     const { dismissedPromotions = [] } = await chrome.storage.local.get("dismissedPromotions");
-    const closed = dismissedPromotions.filter(({ id, end }) =>
-      id === invite.id || day(end) + 86400000 > Date.now());
+    const openedOn = today();
+    let closed = dismissedPromotions.filter((entry) => entry?.date === openedOn);
     const skip = closed.map(({ id }) => id);
     const active = (item) => item === invite ? !skip.includes(invite.id) : eligible(item, Date.now(), skip);
     const slides = [];
@@ -225,7 +231,9 @@
       box.hidden = true;
       document.getElementById("promote-link").focus();
       skip.push(current.id);
-      closed.push(current === invite ? { id: invite.id } : { id: current.id, end: current.end });
+      const date = today();
+      closed = closed.filter((entry) => entry.date === date);
+      closed.push({ id: current.id, date });
       move(1);
       try {
         await chrome.storage.local.set({ dismissedPromotions: closed });

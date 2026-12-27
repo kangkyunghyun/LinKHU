@@ -119,7 +119,7 @@ test("no public read, other origins, bad files, bad fields or excessive requests
   })).status, 429);
 });
 
-async function popup(enabled, slides = [], storage = {}, random = 0.99) {
+async function popup(enabled, slides = [], storage = {}, random = 0.99, now = Date.now) {
   const el = () => Object.assign(new EventTarget(), { hidden: true });
   const box = Object.assign(el(), { dataset: { enabled }, matches: () => false });
   const link = Object.assign(el(), {
@@ -131,11 +131,12 @@ async function popup(enabled, slides = [], storage = {}, random = 0.99) {
       content: { firstElementChild: { cloneNode: (deep) => ({ localName: "svg", deep }) } },
     },
     "promote-link": { focus() { this.focused = true; } },
+    "promotion-status": el(),
     promotion: box, "promotion-link": link, "promotion-dismiss": el(), "promotion-toggle": el(),
   };
   const requests = [];
   const context = {
-    module: {}, URL, AbortSignal,
+    module: {}, URL, AbortSignal, Date: class extends Date { static now = now; },
     chrome: { storage: { local: { get: async () => storage, set: async (data) => Object.assign(storage, data) } } },
     document: Object.assign(el(), { getElementById: (id) => elements[id] }),
     matchMedia: () => Object.assign(el(), { matches: true }),
@@ -522,6 +523,9 @@ test("invite uses one accessible inline image and popup theme tokens", () => {
 
 test("default popup keeps the application link but never starts either banner feed", async () => {
   const html = fs.readFileSync(path.join(__dirname, "../src/popup.html"), "utf8");
+  const dismiss = html.match(/<button id="promotion-dismiss"[^>]*>×<\/button>/)[0];
+  assert.match(dismiss, /aria-label="오늘 하루 안 보기"/);
+  assert.match(dismiss, /title="오늘 하루 안 보기"/);
   assert.match(html, /id="promotion" data-enabled="false"[^>]* hidden/);
   assert.match(html, /id="promote-link" href="https:\/\/linkhu\.nageunelab\.com\/promote\/"/);
   for (const enabled of [undefined, "false"]) {
@@ -564,6 +568,57 @@ test("invite shares the shuffle and dismissals stay independent", async () => {
     await new Promise(setImmediate);
     assert.equal((await popup("true", slides, storage)).box.hidden, true);
   }
+});
+
+test("dismissals end at KST midnight and undated records never hide banners", async () => {
+  const slide = { ...item, start: "2029-12-31" };
+  const storage = {
+    userOrder: ["saved"],
+    dismissedPromotions: [{ id: "local:invite" }, { id: slide.id, end: slide.end }],
+  };
+  let time = first - 1;
+  const open = (slides = [slide]) => popup("true", slides, storage, 0.99, () => time);
+  const dismiss = async ({ elements }) => {
+    elements["promotion-dismiss"].dispatchEvent(new Event("click"));
+    await new Promise(setImmediate);
+  };
+  const updated = await open();
+  assert.equal(updated.link.href, slide.url);
+  await dismiss(updated);
+  assert.equal(updated.link.href, origin + "/promote/");
+  await dismiss(await open());
+  assert.equal((await open()).box.hidden, true);
+  time = first;
+  assert.equal((await open()).link.href, slide.url);
+  assert.equal((await open([])).link.href, origin + "/promote/");
+  assert.equal((await open([{ ...slide, end: "2029-12-31" }])).link.href, origin + "/promote/");
+  assert.deepEqual(storage.userOrder, ["saved"]);
+});
+
+test("a popup left open across midnight uses the click date", async () => {
+  let time = first - 1;
+  const storage = {};
+  const open = () => popup("false", [], storage, 0.99, () => time);
+  const { elements } = await open();
+  time = first;
+  elements["promotion-dismiss"].dispatchEvent(new Event("click"));
+  await new Promise(setImmediate);
+  assert.equal((await open()).box.hidden, true);
+  time += 86400000 - 1;
+  assert.equal((await open()).box.hidden, true);
+  time += 1;
+  assert.equal((await open()).box.hidden, false);
+});
+
+test("failed dismissal write keeps the footer focused and warns until reopen", async () => {
+  const storage = Object.freeze({});
+  const { box, elements } = await popup("false", [], storage);
+  elements["promotion-dismiss"].dispatchEvent(new Event("click"));
+  await new Promise(setImmediate);
+  assert.equal(box.hidden, true);
+  assert.equal(elements["promote-link"].focused, true);
+  assert.match(elements["promotion-status"].textContent, /저장하지 못해/);
+  assert.equal((await popup("false", [], storage)).box.hidden, false);
 });
 
 test("external entries cannot impersonate the invite or displace it with a broken image", async () => {
