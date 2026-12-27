@@ -258,12 +258,14 @@ test("promotion applications only submit after explicit activation", async () =>
   }
   const reviewed = source.replace(/const approvedTerms = .*;/, "const approvedTerms = " + JSON.stringify(exampleTerms) + ";");
   const { cloudflare, resend } = exampleTerms;
-  const page = '<input name="policy" value="' + testPolicy + '"><p>sar@cloudflare.com <span id="cloudflare-terms">' + cloudflare
-    + '</span></p><p>support@resend.com <span id="resend-terms">' + resend + '</span></p>';
-  const policyPage = '<h3 id="promotion-notice" data-effective="' + testPolicy + '"></h3>' + page;
-  checkNotice(page, policyPage);
-  assert.throws(() => checkNotice(page, policyPage.replace(cloudflare, resend)));
-  assert.throws(() => checkNotice(page, policyPage.replace(cloudflare, "%").replace(resend, cloudflare).replace("%", resend)));
+  const termsPage = (cloudflareTerms, resendTerms) =>
+    '<input name="policy" value="' + testPolicy + '"><p>sar@cloudflare.com <span id="cloudflare-terms">' + cloudflareTerms
+    + '</span></p><p>support@resend.com <span id="resend-terms">' + resendTerms + '</span></p>';
+  const page = termsPage(cloudflare, resend);
+  const heading = '<h3 id="promotion-notice" data-effective="' + testPolicy + '"></h3>';
+  checkNotice(page, heading + page);
+  assert.throws(() => checkNotice(page, heading + termsPage(resend, resend)));
+  assert.throws(() => checkNotice(page, heading + termsPage(resend, cloudflare)));
   for (const invalid of [
     { cloudflare: resend, resend: cloudflare },
     { cloudflare, resend: cloudflare },
