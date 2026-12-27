@@ -9,11 +9,17 @@
     url: "https://linkhu.nageunelab.com/promote/",
   };
 
+  const kstOffset = 9 * 3600000;
+
+  function today() {
+    return new Date(Date.now() + kstOffset).toISOString().slice(0, 10);
+  }
+
   function day(value) {
     if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return NaN;
     const ms = Date.parse(value);
     return Number.isFinite(ms) && new Date(ms).toISOString().startsWith(value)
-      ? ms - 9 * 3600000 : NaN;
+      ? ms - kstOffset : NaN;
   }
 
   function eligible(item, now, closed) {
@@ -66,16 +72,20 @@
     }
   }
 
+  const dismissalPrefix = "dismissedPromotion:";
+
   async function show() {
     const box = document.getElementById("promotion");
     const link = document.getElementById("promotion-link");
     const toggle = document.getElementById("promotion-toggle");
     const dismiss = document.getElementById("promotion-dismiss");
-    const { dismissedPromotions = [] } = await chrome.storage.local.get("dismissedPromotions");
-    const closed = dismissedPromotions.filter(({ id, end }) =>
-      id === invite.id || day(end) + 86400000 > Date.now());
-    const skip = closed.map(({ id }) => id);
-    const active = (item) => item === invite ? !skip.includes(invite.id) : eligible(item, Date.now(), skip);
+    const closed = new Set();
+    let pending = {};
+    const broken = [];
+    function active(item) {
+      if (!item || (item !== invite && !eligible(item, Date.now(), broken))) return false;
+      return !closed.has(dismissalPrefix + today() + ":" + item.id);
+    }
     const slides = [];
     async function collect(remote) {
       const response = await request(remote ? "promotions" : "promotions.json", remote);
@@ -83,23 +93,47 @@
       const items = await response.json();
       if (!Array.isArray(items)) return;
       for (const item of items) {
-        if (!active(item)) continue;
+        if (!eligible(item, Date.now(), [])) continue;
         if (remote && (!/^p-[0-9a-f]{32}$/.test(item.id) || item.image !== item.id + ".png")) continue;
         slides.push({ ...item, remote });
       }
     }
+    let current;
+    // 첫 조회 도중 다른 팝업이 저장한 키도 유지한다.
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== "local") return;
+      for (const [key, change] of Object.entries(changes)) {
+        if (!key.startsWith(dismissalPrefix) || change.newValue !== true || closed.has(key)) continue;
+        closed.add(key);
+        if (!current || box.hidden) continue;
+        if (active(current)) schedule();
+        else {
+          clearTimeout(expiry);
+          box.hidden = true;
+          move(1);
+        }
+      }
+    });
+    const local = chrome.storage.local;
+    const keys = local.getKeys ? await local.getKeys() : Object.keys(await local.get(null));
+    const start = dismissalPrefix + today() + ":";
+    const stale = [];
+    for (const key of keys) {
+      if (key.startsWith(start)) closed.add(key);
+      else if (key === "dismissedPromotions" || (key.startsWith(dismissalPrefix) && key < start)) stale.push(key);
+    }
+    if (stale.length) local.remove(stale).catch(() => {});
+
     // Give both feeds a chance in the initial shuffle without blocking on a slow origin.
     const feeds = box.dataset.enabled === "true"
       ? Promise.allSettled([collect(false), collect(true)]) : null;
     if (feeds) await Promise.race([feeds, new Promise((resolve) => setTimeout(resolve, 250))]);
-    if (active(invite)) slides.push(invite);
-    if (!slides.length) await feeds;
-    if (!slides.length) return;
+    // 자정을 넘긴 팝업에서도 닫은 항목을 다시 고를 수 있도록 후보에 남긴다.
+    slides.push(invite);
     shuffle(slides);
 
     const reduced = matchMedia("(prefers-reduced-motion: reduce)");
     let stopped = false;
-    let current;
     let rotation;
     let expiry;
     let loading = false;
@@ -157,7 +191,7 @@
           if (next === current || !active(next)) continue;
           const img = await loadImage(next).catch(() => null);
           if (!img) {
-            skip.push(next.id);
+            broken.push(next.id);
             continue;
           }
           if (automatic && !box.hidden && paused()) return;
@@ -219,20 +253,35 @@
       event.preventDefault();
       move(event.key === "ArrowLeft" ? -1 : 1);
     });
-    dismiss.addEventListener("click", async () => {
-      if (sliding) return;
+    async function saveDismissal(id) {
+      const prefix = dismissalPrefix + today() + ":";
+      const key = prefix + id;
+      closed.add(key);
+      // 같은 날 아직 저장되지 않은 항목도 다시 보낸다.
+      const batch = { [key]: true };
+      for (const entry of Object.keys(pending)) {
+        if (entry.startsWith(prefix)) batch[entry] = true;
+      }
+      pending = batch;
+      const status = document.getElementById("promotion-status");
+      try {
+        await local.set(batch);
+        if (pending !== batch) return;
+        pending = {};
+        status.textContent = "";
+      } catch {
+        if (pending === batch) status.textContent = "닫기 설정을 저장하지 못해 다음에 다시 보일 수 있어요.";
+      }
+    }
+
+    dismiss.addEventListener("click", () => {
+      if (sliding || box.hidden) return;
+      // 팝업이 닫히기 전에 조회나 잠금 대기 없이 저장을 요청한다.
+      saveDismissal(current.id);
       clearTimeout(expiry);
       box.hidden = true;
       document.getElementById("promote-link").focus();
-      skip.push(current.id);
-      closed.push(current === invite ? { id: invite.id } : { id: current.id, end: current.end });
       move(1);
-      try {
-        await chrome.storage.local.set({ dismissedPromotions: closed });
-      } catch {
-        document.getElementById("promotion-status").textContent =
-          "닫기 설정을 저장하지 못해 다음에 다시 보일 수 있어요.";
-      }
     });
     toggle.addEventListener("click", () => {
       stopped = !stopped;
