@@ -72,23 +72,19 @@
     }
   }
 
-  async function readDismissals() {
-    const { dismissedPromotions = [] } = await chrome.storage.local.get("dismissedPromotions");
-    const date = today();
-    return dismissedPromotions.filter((entry) => entry?.date === date);
-  }
+  const dismissalPrefix = "dismissedPromotion:";
 
   async function show() {
     const box = document.getElementById("promotion");
     const link = document.getElementById("promotion-link");
     const toggle = document.getElementById("promotion-toggle");
     const dismiss = document.getElementById("promotion-dismiss");
-    let closed = await readDismissals();
+    const closed = new Set();
+    let pending = {};
     const broken = [];
     function active(item) {
       if (!item || (item !== invite && !eligible(item, Date.now(), broken))) return false;
-      const date = today();
-      return !closed.some((entry) => entry.id === item.id && entry.date === date);
+      return !closed.has(dismissalPrefix + today() + ":" + item.id);
     }
     const slides = [];
     async function collect(remote) {
@@ -102,6 +98,32 @@
         slides.push({ ...item, remote });
       }
     }
+    let current;
+    // 첫 조회 도중 다른 팝업이 저장한 키도 유지한다.
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== "local") return;
+      for (const [key, change] of Object.entries(changes)) {
+        if (!key.startsWith(dismissalPrefix) || change.newValue !== true || closed.has(key)) continue;
+        closed.add(key);
+        if (!current || box.hidden) continue;
+        if (active(current)) schedule();
+        else {
+          clearTimeout(expiry);
+          box.hidden = true;
+          move(1);
+        }
+      }
+    });
+    const local = chrome.storage.local;
+    const keys = local.getKeys ? await local.getKeys() : Object.keys(await local.get(null));
+    const start = dismissalPrefix + today() + ":";
+    const stale = [];
+    for (const key of keys) {
+      if (key.startsWith(start)) closed.add(key);
+      else if (key === "dismissedPromotions" || (key.startsWith(dismissalPrefix) && key < start)) stale.push(key);
+    }
+    if (stale.length) local.remove(stale).catch(() => {});
+
     // Give both feeds a chance in the initial shuffle without blocking on a slow origin.
     const feeds = box.dataset.enabled === "true"
       ? Promise.allSettled([collect(false), collect(true)]) : null;
@@ -112,7 +134,6 @@
 
     const reduced = matchMedia("(prefers-reduced-motion: reduce)");
     let stopped = false;
-    let current;
     let rotation;
     let expiry;
     let loading = false;
@@ -232,30 +253,35 @@
       event.preventDefault();
       move(event.key === "ArrowLeft" ? -1 : 1);
     });
-    dismiss.addEventListener("click", async () => {
-      if (sliding) return;
+    async function saveDismissal(id) {
+      const prefix = dismissalPrefix + today() + ":";
+      const key = prefix + id;
+      closed.add(key);
+      // 같은 날 아직 저장되지 않은 항목도 다시 보낸다.
+      const batch = { [key]: true };
+      for (const entry of Object.keys(pending)) {
+        if (entry.startsWith(prefix)) batch[entry] = true;
+      }
+      pending = batch;
+      const status = document.getElementById("promotion-status");
+      try {
+        await local.set(batch);
+        if (pending !== batch) return;
+        pending = {};
+        status.textContent = "";
+      } catch {
+        if (pending === batch) status.textContent = "닫기 설정을 저장하지 못해 다음에 다시 보일 수 있어요.";
+      }
+    }
+
+    dismiss.addEventListener("click", () => {
+      if (sliding || box.hidden) return;
+      // 팝업이 닫히기 전에 조회나 잠금 대기 없이 저장을 요청한다.
+      saveDismissal(current.id);
       clearTimeout(expiry);
       box.hidden = true;
       document.getElementById("promote-link").focus();
-      const date = today();
-      closed = closed.filter((entry) => entry.date === date);
-      closed.push({ id: current.id, date });
       move(1);
-      try {
-        // 다른 팝업도 같은 목록을 쓰므로 읽기부터 저장 완료까지 한 번에 처리한다.
-        await navigator.locks.request("dismissedPromotions", async () => {
-          const saved = await readDismissals();
-          if (date !== today()) return;
-          const ids = new Set([...saved, ...closed].map(({ id }) => id));
-          await chrome.storage.local.set({
-            dismissedPromotions: Array.from(ids, (id) => ({ id, date })),
-          });
-        });
-        document.getElementById("promotion-status").textContent = "";
-      } catch {
-        document.getElementById("promotion-status").textContent =
-          "닫기 설정을 저장하지 못해 다음에 다시 보일 수 있어요.";
-      }
     });
     toggle.addEventListener("click", () => {
       stopped = !stopped;

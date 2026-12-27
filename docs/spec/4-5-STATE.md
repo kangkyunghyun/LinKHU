@@ -16,7 +16,7 @@
 | --- | --- | --- | --- |
 | `userOrder` | 서비스 식별자 배열 | 설정의 저장 버튼에서 씀<br>팝업과 설정에서 읽음 | 사용자 설정 |
 | `themeMode` | `system`, `light`, `dark` 중 하나 | 팝업과 설정의 테마 토글에서 씀<br>팝업과 설정에서 읽음 | 사용자 설정, 즉시 반영 |
-| `dismissedPromotions` | 내장 안내와 외부 배너별 식별자와 닫은 한국 날짜(YYYY-MM-DD). 오늘과 날짜가 같을 때만 숨김. 날짜가 없거나 다른 기록은 무시하고 다음 닫기 때 제거. 여러 팝업이 닫기 기록을 저장할 때는 차례로 최신 당일 목록과 합쳐 저장 | 팝업 | 사용자 설정, 즉시 반영 |
+| `dismissedPromotion:YYYY-MM-DD:식별자` | 내장 안내와 외부 배너를 닫은 한국 날짜와 식별자별로 `true` 저장. 오늘 키만 숨김에 사용. 팝업을 열 때 지난 날짜 키와 날짜 없는 `dismissedPromotions` 목록을 무시하고 제거 | 팝업 | 사용자 설정, 즉시 반영 |
 | `shortcutNoticeDismissed` | `true` | 팝업에서 쓰고 읽음 | 사용자 설정, 즉시 반영 |
 | `latestReleaseVersion` | 최신 릴리스 버전 문자열. 앞의 `v`를 뗀 값 | 팝업의 버전 안내 | 내부 캐시 |
 | `latestReleaseVersionTime` | 최신 릴리스 버전을 조회한 시각(ms) | 팝업의 버전 안내 | 내부 캐시 |
