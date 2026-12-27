@@ -3,7 +3,7 @@ const origin = "https://linkhu.nageunelab.com";
 const maxFile = 2 * 1024 * 1024;
 const maxBody = maxFile + 32 * 1024;
 const fields = ["title", "category", "url", "description", "start", "end", "email",
-  "image", "consent", "transfer"];
+  "image", "consent", "transfer", "policy"];
 
 const day = 86400000;
 const encoder = new TextEncoder();
@@ -40,7 +40,7 @@ function period(start, end, expires) {
     && start >= date() && end >= start && end < date(expires);
 }
 
-function readFields(data, expires) {
+function readFields(data) {
   if ([...data.keys()].length !== fields.length || !fields.every((key) => data.has(key))) return;
   const { image, ...entry } = Object.fromEntries(data);
   if (!(image instanceof File) || !image.size || image.size > maxFile) return;
@@ -54,10 +54,10 @@ function readFields(data, expires) {
     || !["동아리", "행사", "학생 제작 서비스", "제휴", "기타"].includes(category)
     || email.length > 254 || !mailAddress.test(email)
     || description.length > 1000 || url.length > 1024 || !/^https:\/\/[^/]/i.test(url)
-    || /[\s\\]/.test(url) || !period(start, end, expires)) return;
+    || /[\s\\]/.test(url) || !validDate(start) || !validDate(end) || end < start) return;
   const link = new URL(url);
   if (link.username || link.password) return;
-  return { title, category, url, description, start, end, email, consent, transfer, image };
+  return { title, category, url, description, start, end, email, consent, transfer, image, policy: entry.policy };
 }
 
 // 형식과 크기는 본문에서 직접 검사한다. 게시본은 원본을 복사하지 않고 검토 후 재인코딩한다.
@@ -122,9 +122,10 @@ async function multipart(request) {
   return !body.ok ? body : body.formData().catch(() => reply(400));
 }
 
-function stateOf(row) {
+function stateOf(row, env) {
   if (row.state !== "approved" || date() < row.approved_start) return row.state;
-  return date() <= row.approved_end ? "live" : "ended";
+  if (date() > row.approved_end) return "ended";
+  return env.PUBLIC_FEED_ENABLED === "true" && currentPolicy(env, row.policy) ? "live" : "approved";
 }
 
 const labels = {
@@ -132,10 +133,10 @@ const labels = {
 };
 
 function message(row, event) {
-  const lines = [`홍보 신청을 접수했습니다. 운영자가 검토한 뒤 승인 여부와 일정을 이메일로 안내합니다.`];
-  if (event === "approved") lines[0] = `홍보 신청을 승인했습니다. 게시 기간은 ${row.approved_start}부터 ${row.approved_end}까지입니다(한국 시간).`;
+  const lines = [`홍보 신청을 접수했습니다. 운영자가 검토한 뒤 결과를 이메일로 안내합니다.`];
+  if (event === "approved") lines[0] = `홍보 신청을 승인했습니다. 승인 기간은 ${row.approved_start}부터 ${row.approved_end}까지입니다(한국 시간). 외부 배너를 지원하는 확장 버전에서만 표시할 수 있으며 실제 노출은 보장되지 않습니다.`;
   if (event === "rejected") lines[0] = `홍보 신청을 반려했습니다.\n사유\n${row.reason}`;
-  if (event === "withdrawn") lines[0] = "홍보 승인을 철회했습니다. 배너 게시를 중단합니다.";
+  if (event === "withdrawn") lines[0] = "홍보 신청 승인을 철회했습니다.";
   lines.push(`접수 번호 ${row.id.slice(0, 12)}`, "아래 링크에서 접수 후 30일 동안 상태를 확인하세요. 다른 사람에게 공유하지 마세요.",
     `${origin}/promote/status/#${row.token}`);
   return lines.join("\n\n");
@@ -144,28 +145,48 @@ function message(row, event) {
 const lease = 60000;
 const retryWindow = 23 * 3600000; // Resend keeps the idempotency key for 24 hours.
 
+function currentPolicy(env, policy) {
+  return typeof policy === "string" && policy === env.PROMOTIONS_POLICY_DATE && validDate(policy) && policy <= date();
+}
+
+function mailEnabled(env) {
+  return env.PROMOTIONS_ENABLED === "true" && currentPolicy(env, env.PROMOTIONS_POLICY_DATE)
+    && typeof env.RESEND_API_KEY === "string"
+    && /^[!-~]+$/.test(env.RESEND_API_KEY) && typeof env.MAIL_FROM === "string" && mailAddress.test(env.MAIL_FROM);
+}
+
+function mailBody(env, row, event) {
+  return JSON.stringify({
+    from: env.MAIL_FROM, to: [row.email], subject: `[LinKHU] 홍보 신청 ${labels[event]} 안내`,
+    text: message(row, event),
+  });
+}
+
 // An expired lease also covers a crash after Resend accepted a request.
 async function notify(env, row, event, retry = false) {
-  if (env.PROMOTIONS_ENABLED !== "true" || typeof env.RESEND_API_KEY !== "string"
-    || !/^[!-~]+$/.test(env.RESEND_API_KEY) || typeof env.MAIL_FROM !== "string" || !mailAddress.test(env.MAIL_FROM)) {
+  if (!mailEnabled(env)) {
     // No provider request. Preserve previous attempts and the entire retry window for unsent mail.
     if (!retry) await env.DB.prepare(`UPDATE notifications SET state='failed'
       WHERE application=? AND event=? AND state='pending'`).bind(row.id, event).run();
     return 503;
   }
+  const body = mailBody(env, row, event);
+  const payloadHash = await digest(encoder.encode(body));
   const now = Date.now();
   const claim = await env.DB.prepare(`UPDATE notifications SET state='sending', attempts=attempts+1,
-    first_attempt=coalesce(first_attempt, ?), last_attempt=?
-    WHERE application=? AND event=? AND (first_attempt IS NULL OR first_attempt>?)
-    AND ((?=0 AND state='pending') OR (?=1 AND (state IN ('failed','unknown')
+    first_attempt=coalesce(first_attempt, ?), last_attempt=?, payload_hash=?
+    WHERE application=? AND event=? AND ((attempts=0 AND first_attempt IS NULL)
+      OR (payload_hash=? AND first_attempt>?))
+    AND ((?=0 AND state='pending' AND attempts=0 AND payload_hash IS NULL) OR (?=1 AND (state IN ('failed','unknown')
       OR (state='sending' AND last_attempt<=?) OR (state='pending' AND created<=?))))
-    AND EXISTS (SELECT 1 FROM applications WHERE id=application AND expires>?
+    AND EXISTS (SELECT 1 FROM applications WHERE id=application AND expires>? AND policy=?
       AND (event='received' OR event=applications.state)) RETURNING attempts`)
-    .bind(now, now, row.id, event, now - retryWindow, Number(retry), Number(retry),
-      now - lease, now - lease, now).first();
+    .bind(now, now, payloadHash, row.id, event, payloadHash, now - retryWindow, Number(retry), Number(retry),
+      now - lease, now - lease, now, env.PROMOTIONS_POLICY_DATE).first();
   if (!claim) return 409;
   let state = "unknown";
   let providerId = null;
+  let conflict = false;
   try {
     const response = await fetch("https://api.resend.com/emails", {
       method: "POST", redirect: "error", signal: AbortSignal.timeout(10000),
@@ -173,10 +194,7 @@ async function notify(env, row, event, retry = false) {
         Authorization: `Bearer ${env.RESEND_API_KEY}`, "Content-Type": "application/json",
         "Idempotency-Key": `promotion/${row.id}/${event}`,
       },
-      body: JSON.stringify({
-        from: env.MAIL_FROM, to: [row.email], subject: `[LinKHU] 홍보 신청 ${labels[event]} 안내`,
-        text: message(row, event),
-      }),
+      body,
     });
     if (response.ok) {
       const { id } = await response.json();
@@ -184,27 +202,44 @@ async function notify(env, row, event, retry = false) {
         providerId = id;
         state = "accepted";
       }
-    } else if (response.status < 500 && ![408, 409].includes(response.status)) {
+    } else if (response.status === 409) {
+      conflict = true;
+    } else if (response.status < 500 && response.status !== 408) {
       state = "failed";
     }
   } catch {
     // No response is not evidence of a failed submission. Never log the payload.
   }
-  await env.DB.prepare(`UPDATE notifications SET state=?, provider_id=?
+  await env.DB.prepare(`UPDATE notifications SET state=?, provider_id=?, payload_hash=?
     WHERE application=? AND event=? AND attempts=? AND state='sending'`)
-    .bind(state, providerId, row.id, event, claim.attempts).run();
-  return 204;
+    .bind(state, providerId, conflict ? null : payloadHash, row.id, event, claim.attempts).run();
+  if (conflict) return 409;
+  return state === "accepted" ? 204 : 502;
 }
 
-async function apply(request, env) {
-  if (env.PROMOTIONS_ENABLED !== "true") return reply(503);
+// KV limits writes to the same key to one per second. If cleanup fails,
+// the original expiration still applies. Never renew it or log the key.
+async function discardOriginal(store, id) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 1100));
+    try {
+      await store.delete(id);
+      return;
+    } catch {}
+  }
+}
+
+async function apply(request, env, ctx) {
+  const policy = env.PROMOTIONS_POLICY_DATE;
+  if (!mailEnabled(env) || typeof env.ADMIN_TOKEN !== "string" || !/^[a-f0-9]{64}$/.test(env.ADMIN_TOKEN)) return reply(503);
   const form = await multipart(request);
   if (form instanceof Response) return form;
+  if (form.get("policy") !== policy) return reply(409);
   const received = Date.now();
   const expires = received + 30 * day;
   let data;
   try {
-    data = readFields(form, expires);
+    data = readFields(form);
   } catch {
     return reply(400);
   }
@@ -214,36 +249,81 @@ async function apply(request, env) {
   if (!validImage(bytes, image.type)) return reply(415);
   const hash = await digest(bytes);
   const fingerprint = await digest(encoder.encode(JSON.stringify([entry, hash])));
-  const existing = () => env.DB.prepare("SELECT id FROM applications WHERE fingerprint=? AND expires>?")
-    .bind(fingerprint, Date.now()).first();
+  // Check both schema changes before writing to KV. Never expose the status token on a retry.
+  const existing = () => env.DB.prepare(`SELECT a.id, a.token,
+    n.state='pending' AND n.attempts=0 AND n.payload_hash IS NULL AS pending
+    FROM applications a LEFT JOIN notifications n ON n.application=a.id AND n.event='received'
+    WHERE a.fingerprint=? AND a.policy=? AND a.expires>?`)
+    .bind(fingerprint, policy, Date.now()).first();
+  async function receipt({ id, token, pending }, status = 200) {
+    if (pending) {
+      await notify(env, { id, token, email: entry.email }, "received").catch(() => {});
+    }
+    return reply(status, { id });
+  }
   const duplicate = await existing();
-  if (duplicate) return reply(200, duplicate);
+  if (duplicate) return receipt(duplicate);
+  // A prior write can commit after the first lookup, even across KST midnight.
+  if (!period(entry.start, entry.end, expires)) {
+    const winner = await existing();
+    return winner ? receipt(winner) : reply(400);
+  }
 
   // Avoid storing over-quota files. Recheck in the INSERT to serialize races.
-  const quota = await env.DB.prepare("SELECT count(*) AS total FROM applications WHERE email=? AND received>?")
+  const quota = await env.DB.prepare(`SELECT count(*) AS total,
+    (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='applications'
+      AND name IN ('receipt','decision')) AS triggers FROM applications WHERE email=? AND received>?`)
     .bind(entry.email, received - day).first();
-  if (quota.total >= 3) return reply(429);
+  if (quota.triggers !== 2) return reply(503);
+  if (quota.total >= 3) {
+    const winner = await existing();
+    return winner ? receipt(winner) : reply(429, { limit: "email" });
+  }
   const id = random();
   const token = random();
   // Unique KV keys avoid overwriting a concurrent winner or extending its expiry.
-  await env.APPLICATIONS.put(id, bytes.buffer, { expiration: Math.floor(expires / 1000) });
-  const inserted = await env.DB.prepare(`INSERT INTO applications
-    (id, fingerprint, token, received, expires, title, category, url, description, email,
-     start, end, consent, transfer, mime, original_hash)
-    SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE
-      (SELECT count(*) FROM applications WHERE email=? AND received>?) < 3
-    ON CONFLICT(fingerprint) DO NOTHING RETURNING id`)
-    .bind(id, fingerprint, token, received, expires, entry.title, entry.category, entry.url,
-      entry.description, entry.email, entry.start, entry.end, entry.consent, entry.transfer,
-      image.type, hash, entry.email, received - day).first();
-  if (!inserted) {
-    // Remove only this losing candidate. KV expiry still applies if cleanup fails.
-    try { await env.APPLICATIONS.delete(id); } catch {}
-    const winner = await existing();
-    return winner ? reply(200, winner) : reply(429);
+  const discard = () => {
+    const cleanup = discardOriginal(env.APPLICATIONS, id);
+    return ctx ? ctx.waitUntil(cleanup) : cleanup;
+  };
+  try {
+    await env.APPLICATIONS.put(id, bytes.buffer, { expiration: Math.floor(expires / 1000) });
+  } catch {
+    // No INSERT was issued for this key, even if KV stored the bytes.
+    await discard();
+    return reply(503);
   }
-  await notify(env, { id, token, email: entry.email }, "received").catch(() => {});
-  return reply(201, { id });
+  let inserted;
+  let failure;
+  try {
+    inserted = await env.DB.prepare(`INSERT INTO applications
+      (id, fingerprint, token, received, expires, title, category, url, description, email,
+       start, end, consent, transfer, mime, original_hash, policy)
+      SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE
+        (SELECT count(*) FROM applications WHERE email=? AND received>?) < 3
+      ON CONFLICT(fingerprint) DO NOTHING RETURNING id`)
+      .bind(id, fingerprint, token, received, expires, entry.title, entry.category, entry.url,
+        entry.description, entry.email, entry.start, entry.end, entry.consent, entry.transfer,
+        image.type, hash, policy, entry.email, received - day).first();
+  } catch (error) {
+    // SQLite's primary result code 19 and D1's explicit SQLITE_CONSTRAINT
+    // indicate a rejection for this INSERT. Unknown errors may still commit.
+    const rejected = (error?.code === "ERR_SQLITE_ERROR" && (error.errcode & 255) === 19)
+      || /^D1_ERROR: .*: SQLITE_CONSTRAINT(?: \(extended: SQLITE_CONSTRAINT_\w+\))?$/.test(error?.message);
+    failure = rejected ? "rejected" : "unknown";
+  }
+  if (inserted) return receipt({ id, token, pending: true }, 201);
+
+  let winner;
+  try {
+    winner = await existing();
+  } finally {
+    // Zero rows and explicit rejections are final even if the lookup throws.
+    // A timeout can still commit unless another request already won.
+    if (winner ? winner.id !== id : failure !== "unknown") await discard();
+  }
+  if (winner) return receipt(winner, winner.id === id ? 201 : 200);
+  return failure ? reply(503) : reply(429, { limit: "email" });
 }
 
 async function status(request, env) {
@@ -251,10 +331,10 @@ async function status(request, env) {
   if (!body.ok) return body;
   const token = await body.text();
   if (!/^[a-f0-9]{64}$/.test(token)) return reply(404);
-  const row = await env.DB.prepare(`SELECT substr(id,1,12) AS receipt, state, approved_start, approved_end, reason
+  const row = await env.DB.prepare(`SELECT substr(id,1,12) AS receipt, state, policy, approved_start, approved_end, reason
     FROM applications WHERE token=? AND expires>?`).bind(token, Date.now()).first();
   if (!row) return reply(404);
-  const result = { receipt: row.receipt, state: stateOf(row) };
+  const result = { receipt: row.receipt, state: stateOf(row, env) };
   if (row.state === "approved") Object.assign(result, { start: row.approved_start, end: row.approved_end });
   if (row.state === "rejected") result.reason = row.reason;
   return reply(200, result);
@@ -306,18 +386,21 @@ function authorized(request, env) {
 }
 
 async function detail(env, row) {
-  const { results } = await env.DB.prepare(`SELECT event, state, attempts, first_attempt, last_attempt, created
+  const { results } = await env.DB.prepare(`SELECT event, state, attempts, payload_hash, first_attempt, last_attempt, created
     FROM notifications WHERE application=? ORDER BY created`).bind(row.id).all();
   const now = Date.now();
-  const mail = results.map(({ event, state, attempts, first_attempt, last_attempt, created }) => {
+  const mail = await Promise.all(results.map(async ({ event, state, attempts, payload_hash, first_attempt, last_attempt, created }) => {
     if (state === "sending" && last_attempt <= now - lease) state = "unknown";
     if (state === "pending" && created <= now - lease) state = "failed";
-    const retry = (event === "received" || event === row.state) && ["failed", "unknown"].includes(state)
-      && (first_attempt === null || first_attempt > now - retryWindow);
+    const retry = currentPolicy(env, row.policy)
+      && (event === "received" || event === row.state) && ["failed", "unknown"].includes(state)
+      && (first_attempt === null || first_attempt > now - retryWindow)
+      && (!attempts || payload_hash === await digest(encoder.encode(mailBody(env, row, event))));
     return { event, state, attempts, retry };
-  });
-  const { token, original_hash, ...visible } = row;
-  return reply(200, { ...visible, state: stateOf(row), mail });
+  }));
+  const { token, original_hash, policy, ...visible } = row;
+  visible.policyCurrent = currentPolicy(env, policy);
+  return reply(200, { ...visible, state: stateOf(row, env), mail });
 }
 
 async function admin(request, env, match) {
@@ -327,12 +410,15 @@ async function admin(request, env, match) {
   if (request.method !== (read ? "GET" : "POST")) return reply(405);
   const db = env.DB;
   if (!id) {
-    const { results } = await db.prepare(`SELECT id, received, title, category, state, approved_start, approved_end
+    const { results } = await db.prepare(`SELECT id, received, title, category, state, policy, approved_start, approved_end
       FROM applications WHERE expires>? ORDER BY received DESC`).bind(Date.now()).all();
-    return reply(200, results.map((row) => ({ ...row, state: stateOf(row) })));
+    return reply(200, results.map((row) => {
+      const { policy, ...visible } = row;
+      return { ...visible, state: stateOf(row, env) };
+    }));
   }
   const row = await db.prepare(`SELECT id, received, expires, title, category, url, description, email,
-    start, end, approved_start, approved_end, state, reason, mime, original_hash, token
+    start, end, approved_start, approved_end, state, reason, mime, original_hash, token, policy
     FROM applications WHERE id=? AND expires>?`).bind(id, Date.now()).first();
   if (!row) return reply(404);
   if (!action) return detail(env, row);
@@ -340,11 +426,12 @@ async function admin(request, env, match) {
     const image = await env.APPLICATIONS.get(id, "arrayBuffer");
     return image ? new Response(image, { headers: { ...headers, "Content-Type": row.mime } }) : reply(404);
   }
+  if (action !== "withdraw" && !currentPolicy(env, row.policy)) return reply(409);
   if (retry) return reply(await notify(env, row, retry, true));
 
   const next = { review: "reviewing", approve: "approved", reject: "rejected", withdraw: "withdrawn" }[action];
   const expected = action === "review" ? "received" : action === "withdraw" ? "approved" : "reviewing";
-  if (row.state !== expected || stateOf(row) === "ended") return reply(409);
+  if (row.state !== expected || stateOf(row, env) === "ended") return reply(409);
   let image = null;
   let publicId = null;
   if (action === "approve") {
@@ -367,24 +454,28 @@ async function admin(request, env, match) {
   }
   const changed = await db.prepare(`UPDATE applications SET state=?, approved_start=?, approved_end=?,
     reason=?, public_id=?, publication=? WHERE id=? AND state=? AND expires>?
+    AND (state='approved' OR policy=?)
     AND (state!='approved' OR approved_end>=date('now', '+9 hours')) RETURNING id`)
-    .bind(next, row.approved_start, row.approved_end, row.reason, publicId, image, id, expected, Date.now()).first();
+    .bind(next, row.approved_start, row.approved_end, row.reason, publicId, image, id, expected, Date.now(), row.policy).first();
   if (!changed) return reply(409);
-  if (next !== "reviewing") await notify(env, row, next).catch(() => {});
+  if (next !== "reviewing" && currentPolicy(env, row.policy)) await notify(env, row, next).catch(() => {});
   return reply(204);
 }
 
 async function published(request, env, id) {
   if (request.method !== "GET") return reply(405, null, publicHeaders);
-  const active = "state='approved' AND expires>? AND ? BETWEEN approved_start AND approved_end";
+  if (env.PUBLIC_FEED_ENABLED !== "true" || !currentPolicy(env, env.PROMOTIONS_POLICY_DATE)) {
+    return reply(id ? 404 : 200, id ? null : [], publicHeaders);
+  }
+  const active = "state='approved' AND policy=? AND expires>? AND ? BETWEEN approved_start AND approved_end";
   if (!id) {
     const { results } = await env.DB.prepare(`SELECT public_id AS id, public_id || '.png' AS image,
       title, category, url, approved_start AS start, approved_end AS end FROM applications WHERE ${active}`)
-      .bind(Date.now(), date()).all();
+      .bind(env.PROMOTIONS_POLICY_DATE, Date.now(), date()).all();
     return reply(200, results, publicHeaders);
   }
   const row = await env.DB.prepare(`SELECT publication FROM applications WHERE ${active} AND public_id=?`)
-    .bind(Date.now(), date(), id).first();
+    .bind(env.PROMOTIONS_POLICY_DATE, Date.now(), date(), id).first();
   if (!row) return reply(404, null, publicHeaders);
   const binary = atob(row.publication);
   const bytes = new Uint8Array(binary.length);
@@ -399,7 +490,7 @@ export default {
     await env.DB.prepare("DELETE FROM applications WHERE expires<=?").bind(Date.now()).run();
   },
 
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     try {
       const { pathname, search } = new URL(request.url);
       if (search) return reply(404);
@@ -415,7 +506,7 @@ export default {
         key: pathname + ":" + (request.headers.get("CF-Connecting-IP") || "unknown"),
       });
       if (!success) return reply(429);
-      return pathname === "/status" ? await status(request, env) : await apply(request, env);
+      return pathname === "/status" ? await status(request, env) : await apply(request, env, ctx);
     } catch {
       return reply(503);
     }

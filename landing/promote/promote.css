@@ -1,3 +1,5 @@
+body { min-width: 0; }
+
 header, main {
   width: min(960px, 100% - 40px);
   margin: auto;
@@ -10,6 +12,7 @@ header, header a {
 }
 
 header {
+  flex-wrap: wrap;
   justify-content: space-between;
   padding: 24px 0;
   border-bottom: 1px solid var(--line);

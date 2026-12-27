@@ -75,7 +75,7 @@ function application(changes = {}) {
     title: item.title, category: item.category, url: item.url, description: "소개",
     start: today(), end: today(9), email: "a@example.org",
     image: new Blob([Buffer.from(png, "base64")], { type: "image/png" }),
-    consent: "yes", transfer: "yes", ...changes,
+    consent: "yes", transfer: "yes", policy: testPolicy, ...changes,
   };
   for (const [key, value] of Object.entries(values)) data.append(key, value);
   return data;
@@ -90,12 +90,13 @@ async function send(body, env, method = "POST", source = origin) {
 }
 
 const allow = { limit: async () => ({ success: true }) };
+const testPolicy = "2000-01-01";
 
 const day = 86400000;
 const today = (offset = 0) => new Date(Date.now() + 9 * 3600000 + offset * day).toISOString().slice(0, 10);
 
-test("no public read, other origins, bad files, bad fields or excessive requests", async () => {
-  const env = { RATE_LIMITER: allow, PROMOTIONS_ENABLED: "true" };
+test("no public read, other origins, bad files, bad fields or excessive requests", async (t) => {
+  const { env } = await fixture(t);
   assert.equal((await send(null, env, "OPTIONS")).status, 204);
   assert.equal((await send(null, env, "GET")).status, 405);
   const denied = await send(application(), env, "POST", origin + ".example.org");
@@ -197,45 +198,151 @@ test("carousel skips broken images and never follows a swipe as a link click", a
   assert.equal(requests.filter((url) => url.endsWith("broken.png")).length, 1);
 });
 
+const exampleTerms = {
+  cloudflare: "이전 국가 가상국. 보유 기간 접수일부터 30일.",
+  resend: "이전 국가 시험국. 보유 기간 발송일부터 30일.",
+};
+
+function checkNotice(html, notice) {
+  const effective = html.match(/name="policy" value="(\d{4}-\d{2}-\d{2})"/)[1];
+  assert.ok(notice.includes('id="promotion-notice" data-effective="' + effective + '"'));
+  const terms = {};
+  for (const [provider, contact] of [["cloudflare", "sar@cloudflare.com"], ["resend", "support@resend.com"]]) {
+    const read = (page) => {
+      const marker = 'id="' + provider + '-terms">';
+      assert.equal(page.split(marker).length, 2);
+      const line = page.split(marker)[0];
+      assert.ok(line.slice(Math.max(line.lastIndexOf("<li>"), line.lastIndexOf("<p>"))).includes(contact));
+      return page.split(marker)[1].split("</span>")[0].trim();
+    };
+    terms[provider] = read(html);
+    assert.ok(terms[provider]);
+    assert.equal(terms[provider], read(notice));
+  }
+  return { terms, effective };
+}
+
+function applicationScreen(open, effective, terms, source, fetch) {
+  const field = { value: "", setCustomValidity() {}, addEventListener() {} };
+  const parts = { fieldset: { disabled: true }, button: { disabled: true }, ".picture img": { removeAttribute() {} } };
+  const elements = { policy: { value: effective }, image: field, title: field, url: field, description: field, start: {}, end: {} };
+  const listeners = {};
+  const form = {
+    dataset: { open }, elements, reset() {},
+    querySelector: (key) => parts[key],
+    addEventListener: (key, fn) => { listeners[key] = fn; },
+    reportValidity: () => true,
+  };
+  const ids = { "cloudflare-terms": { textContent: terms.cloudflare }, "resend-terms": { textContent: terms.resend } };
+  require("node:vm").runInNewContext(source, {
+    document: { querySelector: () => form, getElementById: (id) => ids[id] ??= { focus() {} } },
+    FormData: class {}, URL, AbortSignal, Date, fetch,
+  });
+  assert.equal(parts.fieldset.disabled, false);
+  return { button: parts.button, elements, ids, listeners };
+}
+
 test("promotion applications only submit after explicit activation", async () => {
   const dir = path.join(__dirname, "../landing/promote");
   const html = fs.readFileSync(path.join(dir, "index.html"), "utf8");
+  const notice = fs.readFileSync(path.join(dir, "../privacy/index.html"), "utf8");
+  const source = fs.readFileSync(path.join(dir, "promote.js"), "utf8");
   assert.match(html, /form-action 'none'/);
   assert.match(html, /<fieldset disabled>/);
   assert.match(html, /<button type="submit" disabled>/);
-  const source = fs.readFileSync(path.join(dir, "promote.js"), "utf8");
-  for (const open of [undefined, "false", "true"]) {
-    const field = { value: "", setCustomValidity() {}, addEventListener() {} };
-    const parts = { fieldset: { disabled: true }, button: { disabled: true }, ".picture img": {} };
-    const elements = { image: field, title: field, url: field, description: field, start: {}, end: {} };
-    const listeners = {};
-    const form = {
-      dataset: { open }, elements,
-      querySelector: (key) => parts[key],
-      addEventListener: (key, fn) => { listeners[key] = fn; },
-      reportValidity: () => true,
-    };
+  assert.match(html, /<form data-open="(?:true|false)"/);
+  for (const name of ["consent", "transfer"]) assert.ok(html.includes('name="' + name + '" value="yes" required'));
+  if (html.includes('data-open="true"')) {
+    const { terms, effective } = checkNotice(html, notice);
+    assert.equal(applicationScreen("true", effective, terms, source).button.disabled, false);
+  }
+  const reviewed = source.replace(/const approvedTerms = .*;/, "const approvedTerms = " + JSON.stringify(exampleTerms) + ";");
+  const { cloudflare, resend } = exampleTerms;
+  const termsPage = (cloudflareTerms, resendTerms) =>
+    '<input name="policy" value="' + testPolicy + '"><p>sar@cloudflare.com <span id="cloudflare-terms">' + cloudflareTerms
+    + '</span></p><p>support@resend.com <span id="resend-terms">' + resendTerms + '</span></p>';
+  const page = termsPage(cloudflare, resend);
+  const heading = '<h3 id="promotion-notice" data-effective="' + testPolicy + '"></h3>';
+  checkNotice(page, heading + page);
+  assert.throws(() => checkNotice(page, heading + termsPage(resend, resend)));
+  assert.throws(() => checkNotice(page, heading + termsPage(resend, cloudflare)));
+  for (const invalid of [
+    { cloudflare: resend, resend: cloudflare },
+    { cloudflare, resend: cloudflare },
+    { cloudflare: cloudflare.replace("가상국", "미정"), resend },
+    { cloudflare, resend: resend.replace("30일", "미정") },
+    { cloudflare: cloudflare.replace("30일", "7일"), resend },
+    { cloudflare, resend: resend.replace("30일", "7일") },
+  ]) {
+    const invalidSource = source.replace(/const approvedTerms = .*;/, "const approvedTerms = " + JSON.stringify(invalid) + ";");
+    assert.equal(applicationScreen("true", testPolicy, invalid, invalidSource).button.disabled, true);
+  }
+  for (const [open, effective, terms, enabled] of [
+    [undefined, testPolicy, exampleTerms, false], ["false", testPolicy, exampleTerms, false],
+    ["true", undefined, exampleTerms, false], ["true", today(1), exampleTerms, false],
+    ["true", "2000-02-31", exampleTerms, false], ["true", today(), { cloudflare, resend: "" }, false],
+    ["true", today(), { cloudflare: resend, resend: cloudflare }, false],
+    ["true", today(), { cloudflare: cloudflare.replace("가상국", "시험국"), resend }, false],
+    ["true", today(), { cloudflare, resend: resend.replace("30일", "12일") }, false],
+    ["true", today(), { cloudflare, resend: cloudflare }, false],
+    ["true", today(), { cloudflare: "미정", resend }, false],
+    ["true", today(), exampleTerms, true],
+  ]) {
     let calls = 0;
-    require("node:vm").runInNewContext(source, {
-      document: { querySelector: () => form, getElementById: () => ({ focus() {} }) },
-      FormData: class {}, URL, AbortSignal,
-      fetch: async () => { calls++; return { status: 429 }; },
+    const { button, ids, listeners } = applicationScreen(open, effective, terms, reviewed, async () => {
+      calls++;
+      return Response.json({ limit: "email" }, { status: 429 });
     });
-    assert.equal(parts.fieldset.disabled, false);
-    assert.equal(parts.button.disabled, open !== "true");
+    assert.equal(button.disabled, !enabled);
+    assert.equal(calls, 0);
     let prevented = false;
     await listeners.submit({ preventDefault() { prevented = true; } });
     assert.equal(prevented, true);
-    assert.equal(calls, open === "true" ? 1 : 0);
+    assert.equal(calls, Number(enabled));
+    if (enabled) {
+      assert.match(ids.result.textContent, /24시간/);
+      assert.doesNotMatch(ids.result.textContent, /1분/);
+      assert.equal(button.textContent, "홍보 신청 보내기");
+    }
   }
 });
 
-async function fixture(t) {
+test("lost response preserves the original dates until the user edits the form", async t => {
+  const now = Date.parse("2030-01-01T14:59:59Z");
+  t.mock.method(Date, "now", () => now);
+  const source = fs.readFileSync(path.join(__dirname, "../landing/promote/promote.js"), "utf8")
+    .replace(/const approvedTerms = .*;/, "const approvedTerms = " + JSON.stringify(exampleTerms) + ";");
+  const { listeners, elements, ids } = applicationScreen("true", testPolicy, exampleTerms, source,
+    async () => responses.shift());
+  const responses = [new Response(null, { status: 503 }), new Response(null, { status: 429 }), Response.json({ id: "a".repeat(64) })];
+  const submit = () => listeners.submit({ preventDefault() {} });
+  elements.start.value = today();
+  await submit();
+  Date.now.mock.mockImplementation(() => now + 1000);
+  await submit();
+  assert.equal(elements.start.min, today(-1));
+  assert.match(ids.result.textContent, /1분/);
+  listeners.input();
+  assert.equal(elements.start.min, today());
+  await submit();
+  assert.match(ids.result.textContent, /접수 번호 a{12} /);
+  assert.match(ids.result.textContent, /다시 신청하지 말고.*문의/);
+  assert.match(ids.result.textContent, /검토 결과.*이메일/);
+  const contact = "privacy@nageunelab.com";
+  const policy = fs.readFileSync(path.join(__dirname, "../landing/privacy/index.html"), "utf8");
+  assert.ok(policy.includes('href="mailto:' + contact + '"'));
+  assert.ok(ids.result.textContent.includes(contact));
+  assert.match(ids.result.textContent, /공개 이슈.*올리지/);
+  assert.doesNotMatch(ids.result.textContent, /a{13}|홈페이지 하단|문의·제안|mailto:|https?:/);
+});
+
+async function fixture(t, nullablePolicy = false) {
   const { DatabaseSync } = require("node:sqlite");
   const { timingSafeEqual, randomBytes } = require("node:crypto");
   const { default: worker } = await import("../workers/promotions.mjs");
   const db = new DatabaseSync(":memory:");
-  db.exec(fs.readFileSync(path.join(__dirname, "../workers/promotions.sql"), "utf8"));
+  const schema = fs.readFileSync(path.join(__dirname, "../workers/promotions.sql"), "utf8");
+  db.exec(nullablePolicy ? schema.replace("policy TEXT NOT NULL", "policy TEXT") : schema);
   const originals = new Map();
   const mail = [];
   const env = {
@@ -257,6 +364,7 @@ async function fixture(t) {
       put: (key, value, options) => originals.set(key, { value, options }),
     },
     RATE_LIMITER: allow, ADMIN_TOKEN: randomBytes(32).toString("hex"),
+    PROMOTIONS_POLICY_DATE: testPolicy,
     PROMOTIONS_ENABLED: "true", MAIL_FROM: "test@example.org", RESEND_API_KEY: "local-test",
   };
   crypto.subtle.timingSafeEqual = timingSafeEqual;
@@ -300,6 +408,25 @@ function approval(start = today(), end = today(29), image) {
   return data;
 }
 
+test("require an effective matching policy and review and mail settings before storage", async (t) => {
+  const { env, db, originals, mail } = await fixture(t);
+  for (const change of [
+    { PROMOTIONS_POLICY_DATE: undefined }, { PROMOTIONS_POLICY_DATE: today(1) },
+    { PROMOTIONS_POLICY_DATE: "2000-02-31" }, { ADMIN_TOKEN: undefined },
+    { RESEND_API_KEY: undefined }, { MAIL_FROM: "" },
+  ]) assert.equal((await send(application(), { ...env, ...change })).status, 503);
+  const obsolete = application();
+  obsolete.delete("policy");
+  assert.equal((await send(obsolete, env)).status, 409);
+  assert.equal((await send(application({ policy: today(-1) }), env)).status, 409);
+  assert.equal(originals.size, 0);
+  assert.equal(mail.length, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM applications").get().n, 0);
+  env.PROMOTIONS_POLICY_DATE = today();
+  assert.equal((await send(application({ policy: today() }), env)).status, 201);
+  assert.equal(db.prepare("SELECT policy FROM applications").get().policy, today());
+});
+
 test("concurrent duplicates, failed storage, disabled intake and daily recipient limit", async (t) => {
   const { originals, env, db, mail } = await fixture(t);
   env.PROMOTIONS_ENABLED = "false";
@@ -326,7 +453,9 @@ test("concurrent duplicates, failed storage, disabled intake and daily recipient
   assert.ok(!mail[0].text.includes("소개"));
   assert.ok(mail[0].text.includes(receipt.id.slice(0, 12)));
   for (const [title, status] of [["two", 201], ["three", 201], ["four", 429]]) {
-    assert.equal((await send(application({ title, email: "A@example.org" }), env)).status, status);
+    const response = await send(application({ title, email: "A@example.org" }), env);
+    assert.equal(response.status, status);
+    if (status === 429) assert.deepEqual(await response.json(), { limit: "email" });
   }
   assert.equal(mail.length, 3);
   assert.equal(originals.size, 3);
@@ -395,7 +524,7 @@ test("failed decision and lost receipt response survive retry races with stable 
   assert.deepEqual(db.prepare("SELECT * FROM notifications WHERE event='rejected'").get(), before);
   env.PROMOTIONS_ENABLED = "true";
   remote.mockImplementationOnce(() => new Response(null, { status: 502 }));
-  assert.equal((await call(path + "/retry/rejected", "")).status, 204);
+  assert.equal((await call(path + "/retry/rejected", "")).status, 502);
   db.exec("UPDATE notifications SET first_attempt=0 WHERE event='rejected'");
   assert.equal((await call(path + "/retry/rejected", "")).status, 409);
   assert.equal((await detail()).mail.find((m) => m.event === "rejected").retry, false);
@@ -418,6 +547,11 @@ test("approval serves a public projection to the real popup, withdrawal removes 
   assert.deepEqual(race.map((r) => r.status).sort(), [204, 409]);
   assert.equal(mail.length, 2);
   assert.ok(mail[1].text.includes(today(29)));
+  assert.match(mail[1].text, /노출은 보장되지/);
+  assert.deepEqual(await (await feed()).json(), []);
+  assert.equal((await (await call("status", token, null)).json()).state, "approved");
+  assert.equal((await (await call(path)).json()).state, "approved");
+  env.PUBLIC_FEED_ENABLED = "true";
   const response = await feed();
   assert.equal(response.headers.get("Access-Control-Allow-Origin"), "*");
   const [entry] = await response.json();
@@ -425,6 +559,9 @@ test("approval serves a public projection to the real popup, withdrawal removes 
   assert.notEqual(entry.id, id);
   assert.equal((await call("status", entry.id, null)).status, 404);
   const image = "promotions/" + entry.image;
+  env.PUBLIC_FEED_ENABLED = "false";
+  assert.equal((await call(image)).status, 404);
+  env.PUBLIC_FEED_ENABLED = "true";
   const bytes = Buffer.from(await (await call(image, undefined, null, null)).arrayBuffer());
   assert.ok(!bytes.includes("private metadata"));
   assert.notEqual(bytes.toString("base64"), png);
@@ -463,6 +600,7 @@ test("approval serves a public projection to the real popup, withdrawal removes 
 
 test("KST reservation, automatic expiry and scheduled cleanup protect every view", async (t) => {
   const { env, call, worker, db, mail } = await fixture(t);
+  env.PUBLIC_FEED_ENABLED = "true";
   const now = Date.parse("2030-01-01T14:59:59Z");
   t.mock.method(Date, "now", () => now);
   const { id } = await (await send(application(), env)).json();
@@ -518,7 +656,18 @@ test("private Pages views do not persist credentials, render user HTML or enable
   }
   const policy = fs.readFileSync(path.join(__dirname, "../landing/privacy/index.html"), "utf8");
   assert.match(policy, /Resend/);
-  assert.match(policy, /발송일부터 30일간/);
+  assert.match(policy, /id="promotion-notice"/);
+  const applicationPage = fs.readFileSync(path.join(__dirname, "../landing/promote/index.html"), "utf8");
+  for (const item of ["sar@cloudflare.com", "support@resend.com", "발송일부터", "접수 후 30일", "동의 철회"]) {
+    assert.ok(policy.includes(item));
+    assert.ok(applicationPage.includes(item));
+  }
+  for (const text of [policy.split('id="promotion-notice"')[1].split('<h2')[0], applicationPage.split('id="agreements"')[1].split('name="transfer"')[0]]) {
+    const copy = text.replace(/\s+/g, " ");
+    assert.match(copy, /접수 후 30일[^.]*LinKHU의 발송 이력[^.]*삭제/);
+    assert.match(copy, /데이터베이스 복구용 사본[^.]*요금제[^.]*최대 30일/);
+    assert.match(copy, /Resend[^.]*메일과 로그[^.]*각 발송일부터 30일[^.]*백업은 7일/);
+  }
 });
 
 test("invite uses one accessible inline image and popup theme tokens", () => {
@@ -776,7 +925,9 @@ test("external entries cannot impersonate the invite or displace it with a broke
 test("disabled or incomplete mail settings consume no attempts and allow recovery a day later", async (t) => {
   const { env, db, call, remote } = await fixture(t);
   const { MAIL_FROM, RESEND_API_KEY } = env;
-  delete env.RESEND_API_KEY;
+  // The provider configuration can disappear after the application has been committed.
+  const put = env.APPLICATIONS.put;
+  env.APPLICATIONS.put = (...args) => { delete env.RESEND_API_KEY; return put(...args); };
   const { id } = await (await send(application(), env)).json();
   const path = "admin/" + id;
   const retry = (event) => call(path + "/retry/" + event, "");
@@ -815,6 +966,7 @@ test("disabled or incomplete mail settings consume no attempts and allow recover
 
 test("withdrawal rechecks the KST day in SQL when the worker still sees the previous day", async (t) => {
   const { env, db, call, mail } = await fixture(t);
+  env.PUBLIC_FEED_ENABLED = "true";
   const previous = Date.now() - day;
   t.mock.method(Date, "now", () => previous);
   const { id } = await (await send(application(), env)).json();
@@ -895,5 +1047,422 @@ test("leaving status removes details and ignores delayed success or failure on r
     assert.equal(fields.detail.hidden, true);
     assert.equal(fields.notice.textContent, notice);
     if (timing !== "loaded") assert.equal(fields.receipt, undefined);
+  }
+});
+
+test("unmigrated database never stores an original", async t => {
+  const { db, env, originals } = await fixture(t);
+  for (const change of ["DROP TRIGGER receipt", "ALTER TABLE notifications DROP COLUMN payload_hash"]) {
+    db.exec("SAVEPOINT missing");
+    db.exec(change);
+    assert.equal((await send(application(), env)).status, 503);
+    assert.equal(originals.size, 0);
+    db.exec("ROLLBACK TO missing");
+  }
+  db.exec("ALTER TABLE applications DROP COLUMN policy");
+  assert.equal((await send(application(), env)).status, 503);
+  assert.equal(originals.size, 0);
+});
+
+test("lost KV acknowledgements remove only unclaimed uploads during a concurrent retry", async t => {
+  const { env, db, originals, mail, call } = await fixture(t);
+  const put = env.APPLICATIONS.put;
+  const lost = [];
+  env.APPLICATIONS.put = (...args) => {
+    put(...args);
+    if (lost.length < 3) {
+      lost.push(args[0]);
+      throw Error("lost acknowledgement");
+    }
+  };
+  const responses = await Promise.all(Array.from({ length: 4 }, () => send(application(), env)));
+  assert.deepEqual(responses.map(r => r.status).sort(), [201, 503, 503, 503]);
+  const { id } = await responses.find(r => r.status === 201).json();
+  assert.deepEqual([...originals.keys()], [id]);
+  assert.ok(!lost.includes(id));
+  assert.equal((await call("admin/" + id + "/image")).status, 200);
+  assert.equal(db.prepare("SELECT count(*) n FROM applications").get().n, 1);
+  assert.equal(mail.length, 1);
+});
+
+test("KV cleanup spaces and bounds retries and leaves the original expiry on failure", async t => {
+  const { env, db, originals, mail, worker } = await fixture(t);
+  const put = env.APPLICATIONS.put;
+  const times = new Map();
+  const jobs = [];
+  const ctx = { waitUntil(task) { jobs.push(task); } };
+  env.APPLICATIONS.put = (key, value, options) => {
+    times.set(key, [Date.now()]);
+    put(key, value, options);
+    throw Error("lost acknowledgement");
+  };
+  env.APPLICATIONS.delete = key => {
+    const calls = times.get(key);
+    calls.push(Date.now());
+    if (calls.length === 2 || key === times.keys().next().value) throw Error("busy");
+    originals.delete(key);
+  };
+  const start = Date.now();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const request = new Request("https://example.org/applications", {
+      method: "POST", headers: { Origin: origin }, body: application(),
+    });
+    assert.equal((await worker.fetch(request, env, ctx)).status, 503);
+  }
+  assert.equal(jobs.length, 2);
+  await Promise.all(jobs);
+  for (const calls of times.values()) {
+    assert.equal(calls.length, 3);
+    const [write, first, retry] = calls;
+    assert.ok(first - write >= 1000 && retry - first >= 1000);
+  }
+  const [retained] = times.keys();
+  assert.deepEqual([...originals.keys()], [retained]);
+  const { expiration } = originals.get(retained).options;
+  assert.ok(expiration >= Math.floor((start + 30 * day) / 1000));
+  assert.ok(expiration <= Math.floor((times.get(retained)[0] + 30 * day) / 1000));
+  assert.equal(db.prepare("SELECT count(*) n FROM applications").get().n, 0);
+  assert.equal(mail.length, 0);
+});
+
+async function delayInsert(env, fields) {
+  const prepare = env.DB.prepare;
+  let commit;
+  env.DB.prepare = sql => {
+    if (!sql.includes("INSERT INTO applications")) return prepare(sql);
+    return { bind: (...args) => ({ first: async () => {
+      commit = () => prepare(sql).bind(...args).first();
+      throw Error("write timed out");
+    } }) };
+  };
+  assert.equal((await send(application(fields), env)).status, 503);
+  env.DB.prepare = prepare;
+  return commit;
+}
+
+test("an empty read after a D1 timeout cannot discard a late commit", async t => {
+  const { env, db, originals, mail, call, worker } = await fixture(t);
+  const commit = await delayInsert(env);
+  assert.equal(db.prepare("SELECT count(*) n FROM applications").get().n, 0);
+  const { id } = await commit();
+  for (const response of await Promise.all([send(application(), env), send(application(), env)])) {
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { id });
+  }
+  assert.equal(mail.length, 1);
+  assert.equal((await call("admin/" + id + "/image")).status, 200);
+  const { options } = originals.get(id);
+  assert.equal(options.expiration, Math.floor(db.prepare("SELECT expires FROM applications").get().expires / 1000));
+  db.exec("UPDATE applications SET expires=0");
+  assert.equal((await call("admin/" + id + "/image")).status, 404);
+  await worker.scheduled({}, env);
+  assert.equal(db.prepare("SELECT count(*) n FROM notifications").get().n, 0);
+});
+
+for (const [stage, count] of [["insert", 1], ["insert", 2], ["insert", 4], ["quota", 2], ["constraint", 1]]) {
+  test(`late commit at ${stage} with concurrency ${count} yields one receipt and one mail request`, async t => {
+    const { env, db, originals, mail, call } = await fixture(t);
+    const prior = stage === "quota" ? 2 : 0;
+    for (let i = 0; i < prior; i++) assert.equal((await send(application({ title: String(i) }), env)).status, 201);
+    const commit = await delayInsert(env);
+    const prepare = env.DB.prepare;
+    // Hold every retry after its first empty lookup, then commit the timed-out write.
+    const target = stage === "quota" ? "count(*) AS total" : "INSERT INTO applications";
+    let release, waiting = 0;
+    const ready = new Promise(resolve => { release = resolve; });
+    env.DB.prepare = sql => {
+      if (!sql.includes(target)) return prepare(sql);
+      return { bind: (...args) => ({ first: async () => {
+        if (++waiting === count) release(commit());
+        await ready;
+        if (stage === "constraint") throw Error("D1_ERROR: test: SQLITE_CONSTRAINT");
+        return prepare(sql).bind(...args).first();
+      } }) };
+    };
+    const responses = await Promise.all(Array.from({ length: count }, () => send(application(), env)));
+    env.DB.prepare = prepare;
+    assert.equal(waiting, count);
+    const { id } = await ready;
+    for (const response of responses) {
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { id });
+    }
+    assert.equal(mail.length, prior + 1);
+    assert.equal(originals.size, prior + 1);
+    assert.equal((await call("admin/" + id + "/image")).status, 200);
+    const detail = await (await call("admin/" + id)).json();
+    assert.deepEqual(detail.mail, [{ event: "received", state: "accepted", attempts: 1, retry: false }]);
+    assert.equal((await call("admin/" + id + "/retry/received", "")).status, 409);
+    assert.equal((await send(application(), env)).status, 200);
+    if (prior) assert.equal((await send(application({ title: "new" }), env)).status, 429);
+    assert.equal(db.prepare("SELECT count(*) n FROM applications").get().n, prior + 1);
+    assert.equal(mail.length, prior + 1);
+  });
+}
+
+test("late commit after an empty lookup recovers yesterday's application until expiry", async t => {
+  const { env, mail } = await fixture(t);
+  const now = Date.parse("2030-01-01T14:59:59Z");
+  t.mock.method(Date, "now", () => now);
+  const fields = { start: today(), end: today() };
+  const commit = await delayInsert(env, fields);
+  Date.now.mock.mockImplementation(() => now + 1000);
+  const prepare = env.DB.prepare;
+  let winner;
+  env.DB.prepare = sql => {
+    if (!sql.includes("a.fingerprint")) return prepare(sql);
+    return { bind: (...args) => ({ first: async () => {
+      const result = await prepare(sql).bind(...args).first();
+      env.DB.prepare = prepare;
+      winner = await commit();
+      return result;
+    } }) };
+  };
+  const response = await send(application(fields), env);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { id: winner.id });
+  Date.now.mock.mockImplementation(() => now + 30 * day);
+  assert.equal((await send(application(fields), env)).status, 400);
+  assert.equal(mail.length, 1);
+});
+
+test("a recovered receipt does not restart the rolling 24-hour quota", async t => {
+  const { env, originals, mail } = await fixture(t);
+  const now = Date.parse("2030-01-01T14:59:59Z");
+  t.mock.method(Date, "now", () => now);
+  const fields = { start: today(1), end: today(2) };
+  const { id } = await (await send(application(fields), env)).json();
+  Date.now.mock.mockImplementation(() => now + 1000);
+  for (const title of ["two", "three"]) await send(application({ title }), env);
+  Date.now.mock.mockImplementation(() => now + day - 1);
+  assert.deepEqual(await (await send(application(fields), env)).json(), { id });
+  assert.equal((await send(application({ ...fields, title: "four" }), env)).status, 429);
+  Date.now.mock.mockImplementation(() => now + day);
+  assert.equal((await send(application({ ...fields, title: "four" }), env)).status, 201);
+  assert.equal(originals.size, 4);
+  assert.equal(mail.length, 4);
+});
+
+test("applicant retries leave attempted receipt mail to the administrator", async t => {
+  const { env, call, remote, db } = await fixture(t);
+  for (const [status, state] of [[503, "unknown"], [422, "failed"]]) {
+    const fields = { title: state };
+    remote.mockImplementationOnce(() => new Response(null, { status }));
+    const { id } = await (await send(application(fields), env)).json();
+    const count = remote.callCount();
+    const path = "admin/" + id;
+    assert.equal((await send(application(fields), env)).status, 200);
+    assert.equal(remote.callCount(), count);
+    assert.deepEqual((await (await call(path)).json()).mail, [{ event: "received", state, attempts: 1, retry: true }]);
+    assert.equal((await call(path + "/retry/received", "")).status, 204);
+    assert.equal(remote.callCount(), count + 1);
+    db.prepare("UPDATE notifications SET state='sending' WHERE application=?").run(id);
+    assert.equal((await send(application(fields), env)).status, 200);
+    assert.equal(remote.callCount(), count + 1);
+  }
+});
+
+for (const quota of [false, true]) {
+  test(`failed reconciliation after ${quota ? "quota" : "constraint"} rejection cleans the losing upload`, async t => {
+    const { env, db, originals, mail } = await fixture(t);
+    if (quota) {
+      for (const title of ["one", "two"]) await send(application({ title }), env);
+      const put = env.APPLICATIONS.put;
+      env.APPLICATIONS.put = async (...args) => {
+        env.APPLICATIONS.put = put;
+        await send(application({ title: "three" }), env);
+        put(...args);
+      };
+    } else {
+      db.exec("CREATE TRIGGER reject BEFORE INSERT ON applications BEGIN SELECT raise(ABORT, 'test'); END");
+    }
+    const prepare = env.DB.prepare;
+    let attempted = false;
+    env.DB.prepare = sql => {
+      if (sql.includes("INSERT INTO applications")) attempted = true;
+      if (attempted && sql.includes("a.fingerprint")) throw Error("read unavailable");
+      return prepare(sql);
+    };
+    assert.equal((await send(application(), env)).status, 503);
+    assert.ok(attempted);
+    assert.equal(mail.length, quota ? 3 : 0);
+    assert.equal(originals.size, mail.length);
+    assert.deepEqual(new Set(originals.keys()), new Set(db.prepare("SELECT id FROM applications").all().map(row => row.id)));
+  });
+}
+
+test("confirmed quota rejection after upload removes only the losing original", async t => {
+  const { env, db, originals, mail } = await fixture(t);
+  for (const title of ["one", "two"]) assert.equal((await send(application({ title }), env)).status, 201);
+  const responses = await Promise.all(["three", "four"].map(title => send(application({ title }), env)));
+  assert.deepEqual(responses.map(r => r.status).sort(), [201, 429]);
+  assert.deepEqual(new Set(originals.keys()), new Set(db.prepare("SELECT id FROM applications").all().map(r => r.id)));
+  assert.equal(mail.length, 3);
+});
+
+test("a D1 constraint rejection is distinct from an unknown write failure", async t => {
+  const { db, env, originals, mail, call } = await fixture(t);
+  const prepare = env.DB.prepare;
+  let message = "D1_ERROR: test: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)";
+  env.DB.prepare = sql => sql.includes("INSERT INTO applications")
+    ? { bind: () => ({ first: async () => { throw Error(message); } }) }
+    : prepare(sql);
+  assert.equal((await send(application(), env)).status, 503);
+  assert.equal(originals.size, 0);
+  message = "D1_ERROR: Network connection lost.";
+  const start = Date.now();
+  assert.equal((await send(application(), env)).status, 503);
+  assert.equal(db.prepare("SELECT count(*) n FROM applications").get().n, 0);
+  assert.equal(originals.size, 1);
+  const [[id, { options }]] = originals;
+  assert.ok(options.expiration >= Math.floor((start + 30 * day) / 1000));
+  assert.ok(options.expiration <= Math.floor((Date.now() + 30 * day) / 1000));
+  assert.equal((await call("admin/" + id + "/image")).status, 404);
+  assert.equal(mail.length, 0);
+});
+
+test("storage failure rolls back a candidate without deleting a committed original", async t => {
+  const { db, env, originals, mail } = await fixture(t);
+  db.exec("CREATE TRIGGER abort_insert BEFORE INSERT ON applications BEGIN SELECT raise(ABORT, 'test'); END");
+  assert.equal((await send(application(), env)).status, 503);
+  assert.equal(originals.size, 0);
+  assert.equal(mail.length, 0);
+  db.exec("DROP TRIGGER abort_insert");
+  const prepare = env.DB.prepare;
+  env.DB.prepare = sql => {
+    if (!sql.includes("INSERT INTO applications")) return prepare(sql);
+    return { bind: (...args) => ({ first: async () => {
+      await prepare(sql).bind(...args).first();
+      throw Error("response lost");
+    } }) };
+  };
+  const created = await send(application(), env);
+  assert.equal(created.status, 201);
+  const { id } = await created.json();
+  assert.ok(originals.has(id));
+  assert.deepEqual(await (await send(application(), env)).json(), { id });
+  assert.equal(mail.length, 1);
+});
+
+test("identical retry across KST midnight returns the existing receipt only", async t => {
+  const { env, originals, mail } = await fixture(t);
+  const now = Date.parse("2030-01-01T14:59:59Z");
+  t.mock.method(Date, "now", () => now);
+  const dates = { start: today(), end: today() };
+  const first = await (await send(application(dates), env)).json();
+  Date.now.mock.mockImplementation(() => now + 1000);
+  const repeated = await send(application(dates), env);
+  assert.equal(repeated.status, 200);
+  assert.deepEqual(await repeated.json(), first);
+  for (const change of [{ email: "other@example.org" }, { transfer: "" }, { title: "other" }]) {
+    assert.equal((await send(application({ ...dates, ...change }), env)).status, 400);
+  }
+  assert.equal(mail.length, 1);
+  assert.equal(originals.size, 1);
+});
+
+test("provider conflicts on retry are never reported as accepted", async t => {
+  const { env, call, remote } = await fixture(t);
+  remote.mockImplementation(() => new Response(null, { status: 503 }));
+  const { id } = await (await send(application(), env)).json();
+  const path = "admin/" + id;
+  await call(path + "/review", "");
+  await call(path + "/approve", approval());
+  remote.mockImplementation(() => new Response(null, { status: 409 }));
+  const results = [];
+  for (const event of ["received", "approved"]) results.push((await call(path + "/retry/" + event, "")).status);
+  assert.deepEqual(results, [409, 409]);
+  assert.equal(remote.callCount(), 4);
+  assert.ok((await (await call(path)).json()).mail.every(item => !item.retry && item.state === "unknown"));
+  assert.equal((await call(path + "/retry/approved", "")).status, 409);
+  assert.equal(remote.callCount(), 4);
+});
+
+test("ended approval does not imply display", async () => {
+  const fields = {};
+  const context = {
+    window: new EventTarget(), get: id => fields[id] ??= {}, states: { ended: "승인 기간 종료" },
+    location: { hash: "#" + "a".repeat(64), pathname: "/promote/status/" }, history: { replaceState() {} },
+    api: async () => ({ json: () => ({ state: "ended", start: today(-2), end: today(-1) }) }),
+  };
+  require("node:vm").runInNewContext(pageScript("status"), context);
+  await new Promise(setImmediate);
+  assert.match(fields.description.textContent, /승인 기간/);
+  assert.doesNotMatch(fields.description.textContent, /게시 기간/);
+});
+
+test("inconclusive write and read keep the original and recover one pending receipt on retry", async t => {
+  const { db, env, originals, mail } = await fixture(t);
+  const prepare = env.DB.prepare;
+  env.DB.prepare = sql => {
+    if (!sql.includes("INSERT INTO applications")) return prepare(sql);
+    return { bind: (...args) => ({ first: async () => {
+      await prepare(sql).bind(...args).first();
+      env.DB.prepare = () => { throw Error("unavailable"); };
+      throw Error("response lost");
+    } }) };
+  };
+  assert.equal((await send(application(), env)).status, 503);
+  const { id } = db.prepare("SELECT id FROM applications").get();
+  assert.ok(originals.has(id));
+  assert.equal(mail.length, 0);
+  env.DB.prepare = prepare;
+  for (const result of await Promise.all([send(application(), env), send(application(), env)])) {
+    assert.equal(result.status, 200);
+    assert.deepEqual(await result.json(), { id });
+  }
+  assert.equal(mail.length, 1);
+  assert.equal(originals.size, 1);
+});
+
+test("old and missing policy records stay private but remain readable, revocable and expirable", async t => {
+  const { env, db, call, worker, remote } = await fixture(t, true);
+  env.PUBLIC_FEED_ENABLED = "true";
+  for (const policy of [null, "1999-12-31"]) {
+    const { id } = await (await send(application({ title: policy || "legacy" }), env)).json();
+    const path = "admin/" + id;
+    await call(path + "/review", "");
+    const set = db.prepare("UPDATE applications SET policy=? WHERE id=?");
+    set.run(policy, id);
+    assert.equal((await call(path + "/approve", approval())).status, 409);
+    set.run(testPolicy, id);
+    assert.equal((await call(path + "/approve", approval())).status, 204);
+    const { public_id, token } = db.prepare("SELECT public_id, token FROM applications WHERE id=?").get(id);
+    set.run(policy, id);
+    db.prepare("UPDATE notifications SET state='unknown' WHERE application=?").run(id);
+    const attempts = remote.callCount();
+    const detail = await (await call(path)).json();
+    assert.equal(detail.policyCurrent, false);
+    assert.ok(detail.mail.every(item => !item.retry));
+    assert.equal((await (await call("status", token, null)).json()).state, "approved");
+    assert.deepEqual(await (await call("promotions")).json(), []);
+    assert.equal((await call("promotions/" + public_id + ".png")).status, 404);
+    for (const event of ["received", "approved"]) {
+      assert.equal((await call(path + "/retry/" + event, "")).status, 409);
+    }
+    assert.equal((await call(path + "/withdraw", "")).status, 204);
+    assert.equal(remote.callCount(), attempts);
+  }
+  db.exec("UPDATE applications SET expires=0");
+  await worker.scheduled({}, env);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM notifications").get().n, 0);
+});
+
+test("older attempts without a matching request hash cannot be resent within 23 hours", async t => {
+  const { env, db, call, remote } = await fixture(t);
+  remote.mockImplementation(() => { throw Error("no response"); });
+  const { id } = await (await send(application(), env)).json();
+  const path = "admin/" + id;
+  await call(path + "/review", "");
+  await call(path + "/approve", approval());
+  assert.equal(remote.callCount(), 2);
+  for (const hash of [null, "a".repeat(64)]) {
+    db.prepare("UPDATE notifications SET payload_hash=?").run(hash);
+    for (const event of ["received", "approved"]) {
+      assert.equal((await call(path + "/retry/" + event, "")).status, 409);
+    }
+    assert.equal(remote.callCount(), 2);
+    assert.ok((await (await call(path)).json()).mail.every(item => !item.retry));
+    assert.ok(db.prepare("SELECT attempts FROM notifications").all().every(row => row.attempts === 1));
   }
 });
