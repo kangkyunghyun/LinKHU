@@ -217,7 +217,19 @@ async function notify(env, row, event, retry = false) {
   return state === "accepted" ? 204 : 502;
 }
 
-async function apply(request, env) {
+// KV limits writes to the same key to one per second. If cleanup fails,
+// the original expiration still applies. Never renew it or log the key.
+async function discardOriginal(store, id) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 1100));
+    try {
+      await store.delete(id);
+      return;
+    } catch {}
+  }
+}
+
+async function apply(request, env, ctx) {
   const policy = env.PROMOTIONS_POLICY_DATE;
   if (!mailEnabled(env) || typeof env.ADMIN_TOKEN !== "string" || !/^[a-f0-9]{64}$/.test(env.ADMIN_TOKEN)) return reply(503);
   const form = await multipart(request);
@@ -261,9 +273,19 @@ async function apply(request, env) {
   const id = random();
   const token = random();
   // Unique KV keys avoid overwriting a concurrent winner or extending its expiry.
-  await env.APPLICATIONS.put(id, bytes.buffer, { expiration: Math.floor(expires / 1000) });
+  const discard = () => {
+    const cleanup = discardOriginal(env.APPLICATIONS, id);
+    return ctx ? ctx.waitUntil(cleanup) : cleanup;
+  };
+  try {
+    await env.APPLICATIONS.put(id, bytes.buffer, { expiration: Math.floor(expires / 1000) });
+  } catch {
+    // No INSERT was issued for this key, even if KV stored the bytes.
+    await discard();
+    return reply(503);
+  }
   let inserted;
-  let failed = false;
+  let failure;
   try {
     inserted = await env.DB.prepare(`INSERT INTO applications
       (id, fingerprint, token, received, expires, title, category, url, description, email,
@@ -274,17 +296,21 @@ async function apply(request, env) {
       .bind(id, fingerprint, token, received, expires, entry.title, entry.category, entry.url,
         entry.description, entry.email, entry.start, entry.end, entry.consent, entry.transfer,
         image.type, hash, policy, entry.email, received - day).first();
-  } catch {
-    failed = true;
+  } catch (error) {
+    // SQLite's primary result code 19 and D1's explicit SQLITE_CONSTRAINT
+    // indicate a rejection for this INSERT. Unknown errors may still commit.
+    const rejected = (error?.code === "ERR_SQLITE_ERROR" && (error.errcode & 255) === 19)
+      || /^D1_ERROR: .*: SQLITE_CONSTRAINT(?: \(extended: SQLITE_CONSTRAINT_\w+\))?$/.test(error?.message);
+    failure = rejected ? "rejected" : "unknown";
   }
   if (!inserted) {
-    // A lost INSERT response may hide a commit. If this primary read fails too,
-    // leave the candidate under its original TTL and reconcile on the next retry.
     const winner = await existing();
+    // D1 can commit after a timeout, even after an empty primary read.
+    if (failure === "unknown" && !winner) return reply(503);
     if (winner?.id !== id) {
-      try { await env.APPLICATIONS.delete(id); } catch {}
+      await discard();
       if (winner) return reply(200, { id: winner.id });
-      return failed ? reply(503) : reply(429, { limit: "email" });
+      return failure ? reply(503) : reply(429, { limit: "email" });
     }
   }
   await notify(env, { id, token, email: entry.email }, "received").catch(() => {});
@@ -455,7 +481,7 @@ export default {
     await env.DB.prepare("DELETE FROM applications WHERE expires<=?").bind(Date.now()).run();
   },
 
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     try {
       const { pathname, search } = new URL(request.url);
       if (search) return reply(404);
@@ -471,7 +497,7 @@ export default {
         key: pathname + ":" + (request.headers.get("CF-Connecting-IP") || "unknown"),
       });
       if (!success) return reply(429);
-      return pathname === "/status" ? await status(request, env) : await apply(request, env);
+      return pathname === "/status" ? await status(request, env) : await apply(request, env, ctx);
     } catch {
       return reply(503);
     }

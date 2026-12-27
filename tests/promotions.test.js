@@ -199,8 +199,8 @@ test("carousel skips broken images and never follows a swipe as a link click", a
 });
 
 const exampleTerms = {
-  cloudflare: "이전 국가 가상국. 보유 기간 접수일부터 12일.",
-  resend: "이전 국가 시험국. 보유 기간 발송일부터 34일.",
+  cloudflare: "이전 국가 가상국. 보유 기간 접수일부터 30일.",
+  resend: "이전 국가 시험국. 보유 기간 발송일부터 30일.",
 };
 
 function checkNotice(html, notice) {
@@ -268,7 +268,9 @@ test("promotion applications only submit after explicit activation", async () =>
     { cloudflare: resend, resend: cloudflare },
     { cloudflare, resend: cloudflare },
     { cloudflare: cloudflare.replace("가상국", "미정"), resend },
-    { cloudflare, resend: resend.replace("34일", "미정") },
+    { cloudflare, resend: resend.replace("30일", "미정") },
+    { cloudflare: cloudflare.replace("30일", "7일"), resend },
+    { cloudflare, resend: resend.replace("30일", "7일") },
   ]) {
     const invalidSource = source.replace(/const approvedTerms = .*;/, "const approvedTerms = " + JSON.stringify(invalid) + ";");
     assert.equal(applicationScreen("true", testPolicy, invalid, invalidSource).button.disabled, true);
@@ -279,7 +281,7 @@ test("promotion applications only submit after explicit activation", async () =>
     ["true", "2000-02-31", exampleTerms, false], ["true", today(), { cloudflare, resend: "" }, false],
     ["true", today(), { cloudflare: resend, resend: cloudflare }, false],
     ["true", today(), { cloudflare: cloudflare.replace("가상국", "시험국"), resend }, false],
-    ["true", today(), { cloudflare, resend: resend.replace("34일", "12일") }, false],
+    ["true", today(), { cloudflare, resend: resend.replace("30일", "12일") }, false],
     ["true", today(), { cloudflare, resend: cloudflare }, false],
     ["true", today(), { cloudflare: "미정", resend }, false],
     ["true", today(), exampleTerms, true],
@@ -323,7 +325,13 @@ test("lost response preserves the original dates until the user edits the form",
   await submit();
   assert.match(ids.result.textContent, /접수 번호 a{12} /);
   assert.match(ids.result.textContent, /다시 신청하지 말고.*문의/);
-  assert.doesNotMatch(ids.result.textContent, /a{13}/);
+  assert.match(ids.result.textContent, /검토 결과.*이메일/);
+  const contact = "privacy@nageunelab.com";
+  const policy = fs.readFileSync(path.join(__dirname, "../landing/privacy/index.html"), "utf8");
+  assert.ok(policy.includes('href="mailto:' + contact + '"'));
+  assert.ok(ids.result.textContent.includes(contact));
+  assert.match(ids.result.textContent, /공개 이슈.*올리지/);
+  assert.doesNotMatch(ids.result.textContent, /a{13}|홈페이지 하단|문의·제안|mailto:|https?:/);
 });
 
 async function fixture(t, nullablePolicy = false) {
@@ -651,6 +659,12 @@ test("private Pages views do not persist credentials, render user HTML or enable
   for (const item of ["sar@cloudflare.com", "support@resend.com", "발송일부터", "접수 후 30일", "동의 철회"]) {
     assert.ok(policy.includes(item));
     assert.ok(applicationPage.includes(item));
+  }
+  for (const text of [policy.split('id="promotion-notice"')[1].split('<h2')[0], applicationPage.split('id="agreements"')[1].split('name="transfer"')[0]]) {
+    const copy = text.replace(/\s+/g, " ");
+    assert.match(copy, /접수 후 30일[^.]*LinKHU의 발송 이력[^.]*삭제/);
+    assert.match(copy, /데이터베이스 복구용 사본[^.]*요금제[^.]*최대 30일/);
+    assert.match(copy, /Resend[^.]*메일과 로그[^.]*각 발송일부터 30일[^.]*백업은 7일/);
   }
 });
 
@@ -1046,6 +1060,126 @@ test("unmigrated database never stores an original", async t => {
   db.exec("ALTER TABLE applications DROP COLUMN policy");
   assert.equal((await send(application(), env)).status, 503);
   assert.equal(originals.size, 0);
+});
+
+test("lost KV acknowledgements remove only unclaimed uploads during a concurrent retry", async t => {
+  const { env, db, originals, mail, call } = await fixture(t);
+  const put = env.APPLICATIONS.put;
+  const lost = [];
+  env.APPLICATIONS.put = (...args) => {
+    put(...args);
+    if (lost.length < 3) {
+      lost.push(args[0]);
+      throw Error("lost acknowledgement");
+    }
+  };
+  const responses = await Promise.all(Array.from({ length: 4 }, () => send(application(), env)));
+  assert.deepEqual(responses.map(r => r.status).sort(), [201, 503, 503, 503]);
+  const { id } = await responses.find(r => r.status === 201).json();
+  assert.deepEqual([...originals.keys()], [id]);
+  assert.ok(!lost.includes(id));
+  assert.equal((await call("admin/" + id + "/image")).status, 200);
+  assert.equal(db.prepare("SELECT count(*) n FROM applications").get().n, 1);
+  assert.equal(mail.length, 1);
+});
+
+test("KV cleanup spaces and bounds retries and leaves the original expiry on failure", async t => {
+  const { env, db, originals, mail, worker } = await fixture(t);
+  const put = env.APPLICATIONS.put;
+  const times = new Map();
+  const jobs = [];
+  const ctx = { waitUntil(task) { jobs.push(task); } };
+  env.APPLICATIONS.put = (key, value, options) => {
+    times.set(key, [Date.now()]);
+    put(key, value, options);
+    throw Error("lost acknowledgement");
+  };
+  env.APPLICATIONS.delete = key => {
+    const calls = times.get(key);
+    calls.push(Date.now());
+    if (calls.length === 2 || key === times.keys().next().value) throw Error("busy");
+    originals.delete(key);
+  };
+  const start = Date.now();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const request = new Request("https://example.org/applications", {
+      method: "POST", headers: { Origin: origin }, body: application(),
+    });
+    assert.equal((await worker.fetch(request, env, ctx)).status, 503);
+  }
+  assert.equal(jobs.length, 2);
+  await Promise.all(jobs);
+  for (const calls of times.values()) {
+    assert.equal(calls.length, 3);
+    const [write, first, retry] = calls;
+    assert.ok(first - write >= 1000 && retry - first >= 1000);
+  }
+  const [retained] = times.keys();
+  assert.deepEqual([...originals.keys()], [retained]);
+  const { expiration } = originals.get(retained).options;
+  assert.ok(expiration >= Math.floor((start + 30 * day) / 1000));
+  assert.ok(expiration <= Math.floor((times.get(retained)[0] + 30 * day) / 1000));
+  assert.equal(db.prepare("SELECT count(*) n FROM applications").get().n, 0);
+  assert.equal(mail.length, 0);
+});
+
+test("an empty read after a D1 timeout cannot discard a late commit", async t => {
+  const { env, db, originals, mail, call, worker } = await fixture(t);
+  const prepare = env.DB.prepare;
+  let commit;
+  env.DB.prepare = sql => {
+    if (!sql.includes("INSERT INTO applications")) return prepare(sql);
+    return { bind: (...args) => ({ first: async () => {
+      commit = () => prepare(sql).bind(...args).first();
+      throw Error("write timed out");
+    } }) };
+  };
+  assert.equal((await send(application(), env)).status, 503);
+  assert.equal(db.prepare("SELECT count(*) n FROM applications").get().n, 0);
+  const { id } = await commit();
+  env.DB.prepare = prepare;
+  for (const response of await Promise.all([send(application(), env), send(application(), env)])) {
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { id });
+  }
+  assert.equal(mail.length, 1);
+  assert.equal((await call("admin/" + id + "/image")).status, 200);
+  const { options } = originals.get(id);
+  assert.equal(options.expiration, Math.floor(db.prepare("SELECT expires FROM applications").get().expires / 1000));
+  db.exec("UPDATE applications SET expires=0");
+  assert.equal((await call("admin/" + id + "/image")).status, 404);
+  await worker.scheduled({}, env);
+  assert.equal(db.prepare("SELECT count(*) n FROM notifications").get().n, 0);
+});
+
+test("confirmed quota rejection after upload removes only the losing original", async t => {
+  const { env, db, originals, mail } = await fixture(t);
+  for (const title of ["one", "two"]) assert.equal((await send(application({ title }), env)).status, 201);
+  const responses = await Promise.all(["three", "four"].map(title => send(application({ title }), env)));
+  assert.deepEqual(responses.map(r => r.status).sort(), [201, 429]);
+  assert.deepEqual(new Set(originals.keys()), new Set(db.prepare("SELECT id FROM applications").all().map(r => r.id)));
+  assert.equal(mail.length, 3);
+});
+
+test("a D1 constraint rejection is distinct from an unknown write failure", async t => {
+  const { db, env, originals, mail, call } = await fixture(t);
+  const prepare = env.DB.prepare;
+  let message = "D1_ERROR: test: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)";
+  env.DB.prepare = sql => sql.includes("INSERT INTO applications")
+    ? { bind: () => ({ first: async () => { throw Error(message); } }) }
+    : prepare(sql);
+  assert.equal((await send(application(), env)).status, 503);
+  assert.equal(originals.size, 0);
+  message = "D1_ERROR: Network connection lost.";
+  const start = Date.now();
+  assert.equal((await send(application(), env)).status, 503);
+  assert.equal(db.prepare("SELECT count(*) n FROM applications").get().n, 0);
+  assert.equal(originals.size, 1);
+  const [[id, { options }]] = originals;
+  assert.ok(options.expiration >= Math.floor((start + 30 * day) / 1000));
+  assert.ok(options.expiration <= Math.floor((Date.now() + 30 * day) / 1000));
+  assert.equal((await call("admin/" + id + "/image")).status, 404);
+  assert.equal(mail.length, 0);
 });
 
 test("storage failure rolls back a candidate without deleting a committed original", async t => {

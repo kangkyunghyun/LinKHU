@@ -95,7 +95,7 @@ form.addEventListener("submit", async (event) => {
       preview.alt = "";
       document.getElementById("instructions").hidden = true;
       section.hidden = true;
-      result.textContent = "신청을 접수했습니다. 접수 번호 " + id.slice(0, 12) + " (보관해 주세요). 접수 메일의 전용 링크에서 상태를 확인할 수 있어요. 스팸함에도 메일이 없으면 다시 신청하지 말고 홈페이지 하단 ‘문의·제안’에서 접수 번호로 문의해 주세요. 전용 링크는 공유하지 마세요.";
+      result.textContent = "신청을 접수했습니다. 접수 번호 " + id.slice(0, 12) + " (보관해 주세요). 접수 메일의 전용 링크에서 상태를 확인할 수 있어요. 검토 결과는 이메일로 안내해요. 스팸함에도 메일이 없으면 다시 신청하지 말고 privacy@nageunelab.com으로 접수 번호를 적어 문의해 주세요. 공개 이슈에 접수 번호를 올리지 마세요. 전용 링크는 누구와도 공유하지 마세요.";
     } else {
       throw new Error();
     }
@@ -116,7 +116,7 @@ function termsMatch(provider) {
   const text = document.getElementById(provider + "-terms")?.textContent.trim();
   const basis = provider === "cloudflare" ? "접수일" : "발송일";
   return text && text === approvedTerms[provider] && !/미정|미확정|확인 중|TBD|TODO|추후/i.test(text)
-    && /^이전 국가 [가-힣]{2,}(?:, [가-힣]{2,})*\. 보유 기간 (접수일|발송일)부터 [1-9]\d*(?:일|시간|개월|년)\./.exec(text)?.[1] === basis;
+    && /^이전 국가 [가-힣]{2,}(?:, [가-힣]{2,})*\. 보유 기간 (접수일|발송일)부터 30일\.$/.exec(text)?.[1] === basis;
 }
 
 update();
