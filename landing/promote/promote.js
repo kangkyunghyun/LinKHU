@@ -114,8 +114,9 @@ form.addEventListener("submit", async (event) => {
 const approvedTerms = { cloudflare: "", resend: "" };
 function termsMatch(provider) {
   const text = document.getElementById(provider + "-terms")?.textContent.trim();
+  const basis = provider === "cloudflare" ? "접수일" : "발송일";
   return text && text === approvedTerms[provider] && !/미정|미확정|확인 중|TBD|TODO|추후/i.test(text)
-    && /^이전 국가 [가-힣]{2,}(?:, [가-힣]{2,})*\. 보유 기간 .*[1-9]\d*(?:일|시간|개월|년)/.test(text);
+    && /^이전 국가 [가-힣]{2,}(?:, [가-힣]{2,})*\. 보유 기간 (접수일|발송일)부터 [1-9]\d*(?:일|시간|개월|년)\./.exec(text)?.[1] === basis;
 }
 
 update();

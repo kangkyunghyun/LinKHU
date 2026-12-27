@@ -264,11 +264,22 @@ test("promotion applications only submit after explicit activation", async () =>
   checkNotice(page, policyPage);
   assert.throws(() => checkNotice(page, policyPage.replace(cloudflare, resend)));
   assert.throws(() => checkNotice(page, policyPage.replace(cloudflare, "%").replace(resend, cloudflare).replace("%", resend)));
+  for (const invalid of [
+    { cloudflare: resend, resend: cloudflare },
+    { cloudflare, resend: cloudflare },
+    { cloudflare: cloudflare.replace("가상국", "미정"), resend },
+    { cloudflare, resend: resend.replace("34일", "미정") },
+  ]) {
+    const invalidSource = source.replace(/const approvedTerms = .*;/, "const approvedTerms = " + JSON.stringify(invalid) + ";");
+    assert.equal(applicationScreen("true", testPolicy, invalid, invalidSource).button.disabled, true);
+  }
   for (const [open, effective, terms, enabled] of [
     [undefined, testPolicy, exampleTerms, false], ["false", testPolicy, exampleTerms, false],
     ["true", undefined, exampleTerms, false], ["true", today(1), exampleTerms, false],
     ["true", "2000-02-31", exampleTerms, false], ["true", today(), { cloudflare, resend: "" }, false],
     ["true", today(), { cloudflare: resend, resend: cloudflare }, false],
+    ["true", today(), { cloudflare: cloudflare.replace("가상국", "시험국"), resend }, false],
+    ["true", today(), { cloudflare, resend: resend.replace("34일", "12일") }, false],
     ["true", today(), { cloudflare, resend: cloudflare }, false],
     ["true", today(), { cloudflare: "미정", resend }, false],
     ["true", today(), exampleTerms, true],
