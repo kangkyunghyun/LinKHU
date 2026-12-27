@@ -119,7 +119,21 @@ test("no public read, other origins, bad files, bad fields or excessive requests
   })).status, 429);
 });
 
-async function popup(enabled, slides = [], storage = {}, random = 0.99) {
+const subscribers = new WeakMap();
+
+async function popup(enabled, slides = [], storage = {}, random = 0.99, now = Date.now,
+  set = async (data) => Object.assign(storage, data), get = async () => structuredClone(storage)) {
+  if (!subscribers.has(storage)) subscribers.set(storage, new Set());
+  const listeners = subscribers.get(storage);
+  const local = {
+    get,
+    async remove(keys) { for (const key of keys) delete storage[key]; },
+    async set(data) {
+      await set(data);
+      const changes = Object.fromEntries(Object.keys(data).map((key) => [key, { newValue: data[key] }]));
+      for (const listener of listeners) listener(changes, "local");
+    },
+  };
   const el = () => Object.assign(new EventTarget(), { hidden: true });
   const box = Object.assign(el(), { dataset: { enabled }, matches: () => false });
   const link = Object.assign(el(), {
@@ -131,12 +145,14 @@ async function popup(enabled, slides = [], storage = {}, random = 0.99) {
       content: { firstElementChild: { cloneNode: (deep) => ({ localName: "svg", deep }) } },
     },
     "promote-link": { focus() { this.focused = true; } },
+    "promotion-status": el(),
     promotion: box, "promotion-link": link, "promotion-dismiss": el(), "promotion-toggle": el(),
   };
   const requests = [];
   const context = {
-    module: {}, URL, AbortSignal,
-    chrome: { storage: { local: { get: async () => storage, set: async (data) => Object.assign(storage, data) } } },
+    module: {}, URL, AbortSignal, Date: class extends Date { static now = now; },
+    navigator: {},
+    chrome: { storage: { local, onChanged: { addListener: (listener) => listeners.add(listener) } } },
     document: Object.assign(el(), { getElementById: (id) => elements[id] }),
     matchMedia: () => Object.assign(el(), { matches: true }),
     Math: Object.assign(Object.create(Math), { random: () => random }),
@@ -423,7 +439,7 @@ test("approval serves a public projection to the real popup, withdrawal removes 
   const context = {
     module: {}, URL, AbortSignal, clearTimeout() {}, setTimeout() {},
     Math: Object.assign(Object.create(Math), { random: () => 0.99 }),
-    chrome: { storage: { local: { get: async () => ({}) } } },
+    chrome: { storage: { local: { getKeys: async () => [] }, onChanged: { addListener() {} } } },
     document: Object.assign(el(), { getElementById: (key) => key === "promotion-link" ? link : key === "promotion" ? box : el() }),
     matchMedia: () => Object.assign(el(), { matches: true }),
     Image: class { naturalWidth = 1088; naturalHeight = 272; async decode() {} },
@@ -522,6 +538,9 @@ test("invite uses one accessible inline image and popup theme tokens", () => {
 
 test("default popup keeps the application link but never starts either banner feed", async () => {
   const html = fs.readFileSync(path.join(__dirname, "../src/popup.html"), "utf8");
+  const dismiss = html.match(/<button id="promotion-dismiss"[^>]*>×<\/button>/)[0];
+  assert.match(dismiss, /aria-label="오늘 하루 안 보기"/);
+  assert.match(dismiss, /title="오늘 하루 안 보기"/);
   assert.match(html, /id="promotion" data-enabled="false"[^>]* hidden/);
   assert.match(html, /id="promote-link" href="https:\/\/linkhu\.nageunelab\.com\/promote\/"/);
   for (const enabled of [undefined, "false"]) {
@@ -564,6 +583,183 @@ test("invite shares the shuffle and dismissals stay independent", async () => {
     await new Promise(setImmediate);
     assert.equal((await popup("true", slides, storage)).box.hidden, true);
   }
+});
+
+test("dismissals end at KST midnight and undated records never hide banners", async () => {
+  const slide = { ...item, start: "2029-12-31" };
+  const storage = {
+    userOrder: ["saved"],
+    dismissedPromotions: [{ id: "local:invite" }, { id: slide.id, end: slide.end }],
+  };
+  let time = first - 1;
+  const open = (slides = [slide]) => popup("true", slides, storage, 0.99, () => time);
+  const updated = await open();
+  assert.equal(updated.link.href, slide.url);
+  await closeBanner(updated);
+  assert.equal(updated.link.href, origin + "/promote/");
+  await closeBanner(await open());
+  assert.equal((await open()).box.hidden, true);
+  time = first;
+  assert.equal((await open()).link.href, slide.url);
+  assert.equal((await open([])).link.href, origin + "/promote/");
+  assert.equal((await open([{ ...slide, end: "2029-12-31" }])).link.href, origin + "/promote/");
+  assert.deepEqual(storage.userOrder, ["saved"]);
+});
+
+test("a popup left open across midnight uses the click date", async () => {
+  let time = first - 1;
+  const storage = {};
+  const open = () => popup("false", [], storage, 0.99, () => time);
+  const { elements } = await open();
+  time = first;
+  elements["promotion-dismiss"].dispatchEvent(new Event("click"));
+  await new Promise(setImmediate);
+  assert.equal((await open()).box.hidden, true);
+  time += 86400000 - 1;
+  assert.equal((await open()).box.hidden, true);
+  time += 1;
+  assert.equal((await open()).box.hidden, false);
+});
+
+async function closeBanner({ elements }) {
+  elements["promotion-dismiss"].dispatchEvent(new Event("click"));
+  await new Promise(setImmediate);
+}
+
+test("an open popup reconsiders yesterday's banners without retrying broken or expired ones", async () => {
+  const slide = { ...item, start: "2029-12-31" };
+  const slides = [
+    { ...slide, id: "broken", image: "broken.png" },
+    { ...slide, id: "expired", end: "2029-12-31", url: "https://expired.example/" },
+    slide,
+  ];
+  let time = first - 1;
+  const storage = { "dismissedPromotion:2029-12-31:club-1": true, "dismissedPromotion:2029-12-31:expired": true };
+  const view = await popup("true", slides, storage, 0.99, () => time);
+  assert.equal(view.link.href, origin + "/promote/");
+  time = first;
+  await closeBanner(view);
+  assert.equal(view.box.hidden, false);
+  assert.equal(view.link.href, slide.url);
+  assert.equal(view.requests.filter((url) => url.endsWith("broken.png")).length, 1);
+  assert.equal((await popup("true", slides, storage, 0.99, () => time)).link.href, slide.url);
+});
+
+test("moving after midnight restores the invitation dismissed in the same popup", async () => {
+  let time = first - 1;
+  const view = await popup("true", [{ ...item, start: "2029-12-31" }], {}, 0, () => time);
+  await closeBanner(view);
+  assert.equal(view.link.href, item.url);
+  time = first;
+  view.link.dispatchEvent(Object.assign(new Event("keydown"), { key: "ArrowRight" }));
+  await new Promise(setImmediate);
+  assert.equal(view.link.href, origin + "/promote/");
+});
+
+test("click hands off storage synchronously without locks or a second read", async () => {
+  const writes = [];
+  let reads = 0;
+  const view = await popup("false", [], {}, 0, () => first,
+    (data) => writes.push(data), () => ++reads === 1 ? {} : new Promise(() => {}));
+  view.elements["promotion-dismiss"].dispatchEvent(new Event("click"));
+  assert.equal(writes.length, 1);
+  assert.deepEqual(Object.keys(writes[0]), ["dismissedPromotion:2030-01-01:local:invite"]);
+  assert.equal(reads, 1);
+});
+
+test("an already opened popup observes a delayed write even during initial read", async () => {
+  const storage = {};
+  let finish, release;
+  const a = await popup("false", [], storage, 0, () => first, (data) => new Promise((resolve) => {
+    finish = () => resolve(Object.assign(storage, data));
+  }));
+  await closeBanner(a);
+  const b = await popup("false", [], storage, 0, () => first);
+  assert.equal(b.box.hidden, false);
+  const c = popup("false", [], storage, 0, () => first, undefined,
+    () => new Promise((resolve) => { release = () => resolve({}); }));
+  finish();
+  await new Promise(setImmediate);
+  assert.equal(b.box.hidden, true);
+  release();
+  assert.equal((await c).box.hidden, true);
+});
+
+test("yesterday's popup observes another popup dismissing the same banner today", async () => {
+  const storage = {};
+  let time = first - 1;
+  const open = () => popup("true", [{ ...item, start: "2029-12-31" }], storage, 0.99, () => time);
+  await closeBanner(await open());
+  const old = await open();
+  assert.equal(old.link.href, origin + "/promote/");
+  time = first;
+  await closeBanner(await open());
+  await closeBanner(old);
+  assert.equal(old.box.hidden, true);
+  assert.equal((await open()).box.hidden, true);
+});
+
+test("late writes from yesterday and stale cleanup cannot remove today's record", async () => {
+  const storage = { userOrder: ["saved"], dismissedPromotions: [{ id: "local:invite" }] };
+  let finish;
+  const old = await popup("false", [], storage, 0, () => first - 1, (data) => new Promise((resolve) => {
+    finish = () => resolve(Object.assign(storage, data));
+  }));
+  await closeBanner(old);
+  const open = () => popup("false", [], storage, 0, () => first);
+  await closeBanner(await open());
+  finish();
+  await new Promise(setImmediate);
+  assert.equal((await open()).box.hidden, true);
+  assert.deepEqual(Object.keys(storage).sort(), ["dismissedPromotion:2030-01-01:local:invite", "userOrder"]);
+});
+
+test("a successful retry saves both dismissals and clears the previous warning", async () => {
+  const storage = {};
+  let fail = true;
+  const view = await popup("true", [item], storage, 0.99, () => first, async (data) => {
+    if (fail) throw Error("storage unavailable");
+    Object.assign(storage, data);
+  });
+  await closeBanner(view);
+  const status = view.elements["promotion-status"];
+  assert.match(status.textContent, /저장하지 못해/);
+  fail = false;
+  await closeBanner(view);
+  assert.equal(status.textContent, "");
+  assert.equal((await popup("true", [item], storage, 0.99, () => first)).box.hidden, true);
+});
+
+for (const separate of [false, true]) {
+  test("delayed writes preserve both dismissals in " + (separate ? "two popups" : "one popup"), async () => {
+    const storage = {};
+    const pending = [];
+    const write = (data) => new Promise((resolve) => {
+      pending.push(() => resolve(Object.assign(storage, data)));
+    });
+    const open = (random) => popup("true", [item], storage, random, () => first, write);
+    const a = await open(0.99);
+    const b = separate ? await open(0) : a;
+    await closeBanner(a);
+    assert.equal(b.link.href, origin + "/promote/");
+    await closeBanner(b);
+    for (let i = 0; i < 2; i++) {
+      pending.pop()();
+      await new Promise(setImmediate);
+    }
+    assert.equal((await open(0.99)).box.hidden, true);
+  });
+}
+
+test("failed dismissal write keeps the footer focused and warns until reopen", async () => {
+  const storage = Object.freeze({});
+  const { box, elements } = await popup("false", [], storage);
+  elements["promotion-dismiss"].dispatchEvent(new Event("click"));
+  await new Promise(setImmediate);
+  assert.equal(box.hidden, true);
+  assert.equal(elements["promote-link"].focused, true);
+  assert.match(elements["promotion-status"].textContent, /저장하지 못해/);
+  assert.equal((await popup("false", [], storage)).box.hidden, false);
 });
 
 test("external entries cannot impersonate the invite or displace it with a broken image", async () => {
