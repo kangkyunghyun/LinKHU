@@ -73,9 +73,10 @@ function run(work) {
     const errors = {
       401: "관리자 토큰을 확인해 주세요.",
       400: "게시 기간이나 반려 사유를 확인해 주세요.",
-      409: "신청 상태가 바뀌었거나 재시도할 수 없어요. 목록을 새로고침해 주세요.",
+      409: retryMail ? "재시도할 수 없어요. 새로고침한 뒤 발송 이력과 최초 요청 내용을 대조해 주세요." : "신청 상태가 바뀌었거나 재시도할 수 없어요. 목록을 새로고침해 주세요.",
       415: "게시용 이미지를 만들 수 없어요. 원본 형식과 크기를 확인해 주세요.",
       404: "신청을 찾을 수 없어요. 목록을 새로고침해 주세요.",
+      502: "발송 요청 수락을 확인하지 못했어요. 새로고침하고 발송 이력을 확인해 주세요.",
       503: retryMail ? "메일을 다시 요청할 수 없어요. 발송 활성화 여부와 API 키, 발신 주소를 확인해 주세요." : null,
     };
     notice.textContent = errors[error] || "처리 결과를 확인할 수 없어요. 새로고침한 뒤 상태를 확인해 주세요.";
@@ -120,11 +121,13 @@ function display(entry) {
     definition.textContent = value;
     get("facts").append(term, definition);
   }
-  get("review").hidden = entry.state !== "received";
+  const hold = entry.policyCurrent === false;
+  if (hold) get("summary").append(" / 동의한 방침을 확인해야 합니다. 검토, 공개와 발송을 보류합니다.");
+  get("review").hidden = hold || entry.state !== "received";
   get("withdraw").hidden = !["approved", "live"].includes(entry.state);
   const today = date();
   const last = date(entry.expires - 86400000);
-  reject.hidden = entry.state !== "reviewing";
+  reject.hidden = hold || entry.state !== "reviewing";
   approve.hidden = reject.hidden || today > last;
   get("expired").hidden = reject.hidden || today <= last;
   approve.querySelector("button").disabled = true;
@@ -145,7 +148,11 @@ function display(entry) {
       const button = document.createElement("button");
       button.className = "secondary";
       button.textContent = states[item.event] + " 안내 재시도";
-      button.onclick = () => change("retry/" + item.event);
+      button.onclick = () => {
+        if (!item.attempts || confirm("발송사 기록과 최초 요청을 대조했나요? 미수락 건만 같은 내용으로 다시 요청해 주세요.")) {
+          change("retry/" + item.event);
+        }
+      };
       line.append(button);
     }
     if (!item.retry && ["failed", "unknown"].includes(item.state)) line.append(" / 재시도 종료");
@@ -224,7 +231,7 @@ login.onsubmit = (event) => {
 };
 get("review").onclick = () => change("review");
 get("withdraw").onclick = () => {
-  if (confirm("승인을 철회하고 게시를 중단할까요? 신청자에게 이메일로 안내합니다.")) change("withdraw");
+  if (confirm("홍보 신청 승인을 철회할까요?")) change("withdraw");
 };
 approve.elements.start.oninput = () => { approve.elements.end.min = approve.elements.start.value || date(); };
 approve.onsubmit = (event) => {

@@ -9,10 +9,12 @@ const preview = form.querySelector(".picture img");
 const error = document.getElementById("image-error");
 const endpoint = "https://linkhu-promotions.nageunelab.workers.dev/applications";
 
+let retryStart;
+
 function update() {
   preview.alt = fields.title.value.trim() || "선택한 배너";
   const today = new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10);
-  fields.start.min = today;
+  fields.start.min = retryStart || today;
   fields.start.max = fields.end.max = new Date(Date.now() + 29 * 86400000 + 9 * 3600000).toISOString().slice(0, 10);
   fields.end.min = fields.start.value || today;
   const url = URL.canParse(fields.url.value) ? new URL(fields.url.value) : null;
@@ -57,7 +59,10 @@ async function checkImage() {
 }
 
 fields.image.addEventListener("change", checkImage);
-form.addEventListener("input", update);
+form.addEventListener("input", () => {
+  retryStart = undefined;
+  update();
+});
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!accepting || section.hidden) return;
@@ -73,7 +78,10 @@ form.addEventListener("submit", async (event) => {
       redirect: "error", signal: AbortSignal.timeout(30000),
     });
     if (response.status === 429) {
-      result.textContent = "신청 한도에 도달했어요. 1분 뒤 다시 시도해 주세요. 같은 이메일로는 24시간에 3건까지 신청할 수 있어요.";
+      const limit = await response.json().catch(() => null);
+      result.textContent = limit?.limit === "email"
+        ? "같은 이메일로는 24시간에 3건까지 신청할 수 있어요. 최근 3건 중 첫 신청에서 24시간이 지난 뒤 다시 시도해 주세요."
+        : "요청 한도에 도달했어요. 1분 뒤 다시 시도해 주세요.";
     } else if (response.status === 409) {
       result.textContent = "개인정보 처리방침이 바뀌었어요. 페이지를 새로고침하고 변경된 내용을 확인한 뒤 다시 신청해 주세요.";
     } else if ([400, 413, 415].includes(response.status)) {
@@ -81,16 +89,19 @@ form.addEventListener("submit", async (event) => {
     } else if (response.ok) {
       const { id } = await response.json();
       if (!/^[a-f0-9]{64}$/.test(id)) throw new Error();
+      retryStart = undefined;
       form.reset();
       preview.removeAttribute("src");
       preview.alt = "";
       document.getElementById("instructions").hidden = true;
       section.hidden = true;
-      result.textContent = "신청을 접수했습니다. 접수 번호 " + id.slice(0, 12) + " (보관해 주세요). 접수 메일의 전용 링크에서 상태를 확인할 수 있어요. 메일이 늦어지면 스팸함도 확인해 주세요. 검토 결과는 이메일로 알려 드려요.";
+      result.textContent = "신청을 접수했습니다. 접수 번호 " + id.slice(0, 12) + " (보관해 주세요). 접수 메일의 전용 링크에서 상태를 확인할 수 있어요. 스팸함에도 메일이 없으면 다시 신청하지 말고 홈페이지 하단 ‘문의·제안’에서 접수 번호로 문의해 주세요. 전용 링크는 공유하지 마세요.";
     } else {
       throw new Error();
     }
   } catch {
+    // Keep an unchanged retry valid if midnight in Korea passed during the request.
+    retryStart = fields.start.value;
     result.textContent = "접수 여부를 확인할 수 없어요. 입력 내용은 그대로 두고 잠시 후 다시 보내 주세요.";
   } finally {
     submit.textContent = "홍보 신청 보내기";
@@ -99,13 +110,21 @@ form.addEventListener("submit", async (event) => {
   }
 });
 
+// Compare each consent with its reviewed text. A notice alone never opens intake.
+const approvedTerms = { cloudflare: "", resend: "" };
+function termsMatch(provider) {
+  const text = document.getElementById(provider + "-terms")?.textContent.trim();
+  return text && text === approvedTerms[provider] && !/미정|미확정|확인 중|TBD|TODO|추후/i.test(text)
+    && /^이전 국가 [가-힣]{2,}(?:, [가-힣]{2,})*\. 보유 기간 .*[1-9]\d*(?:일|시간|개월|년)/.test(text);
+}
+
 update();
 section.disabled = false;
 const policy = fields.policy?.value;
 const accepting = form.dataset.open === "true" && /^\d{4}-\d{2}-\d{2}$/.test(policy)
   && Number.isFinite(Date.parse(policy)) && new Date(policy).toISOString().startsWith(policy)
-  && policy <= fields.start.min && document.getElementById("cloudflare-terms")?.textContent.trim()
-  && document.getElementById("resend-terms")?.textContent.trim();
+  && policy <= fields.start.min && approvedTerms.cloudflare !== approvedTerms.resend
+  && termsMatch("cloudflare") && termsMatch("resend");
 if (accepting) {
   document.getElementById("agreements").hidden = false;
   document.getElementById("preparing").hidden = true;

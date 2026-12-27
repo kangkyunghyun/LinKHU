@@ -20,7 +20,8 @@ async function show() {
     approved: `승인 기간 ${entry.start} ~ ${entry.end} (한국 시간). 승인이 팝업 노출을 보장하지는 않아요.`,
     reviewing: "운영자가 신청 내용을 검토하고 있어요.",
     rejected: "반려 사유\n" + entry.reason,
-    withdrawn: "승인이 철회되어 배너가 표시되지 않아요.",
+    ended: `승인 기간 ${entry.start} ~ ${entry.end} (한국 시간)이 끝났어요. 실제 노출 여부는 이 화면에서 알 수 없어요.`,
+    withdrawn: "홍보 신청 승인이 철회됐어요.",
   };
   get("state").textContent = states[entry.state];
   get("receipt").textContent = "접수 번호 " + entry.receipt;

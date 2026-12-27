@@ -38,6 +38,7 @@ CREATE TABLE notifications (
   last_attempt INTEGER,
   attempts INTEGER NOT NULL DEFAULT 0,
   provider_id TEXT,
+  payload_hash TEXT,
   PRIMARY KEY (application, event)
 );
 
