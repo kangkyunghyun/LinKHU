@@ -1123,8 +1123,7 @@ test("KV cleanup spaces and bounds retries and leaves the original expiry on fai
   assert.equal(mail.length, 0);
 });
 
-test("an empty read after a D1 timeout cannot discard a late commit", async t => {
-  const { env, db, originals, mail, call, worker } = await fixture(t);
+async function delayInsert(env, fields) {
   const prepare = env.DB.prepare;
   let commit;
   env.DB.prepare = sql => {
@@ -1134,10 +1133,16 @@ test("an empty read after a D1 timeout cannot discard a late commit", async t =>
       throw Error("write timed out");
     } }) };
   };
-  assert.equal((await send(application(), env)).status, 503);
+  assert.equal((await send(application(fields), env)).status, 503);
+  env.DB.prepare = prepare;
+  return commit;
+}
+
+test("an empty read after a D1 timeout cannot discard a late commit", async t => {
+  const { env, db, originals, mail, call, worker } = await fixture(t);
+  const commit = await delayInsert(env);
   assert.equal(db.prepare("SELECT count(*) n FROM applications").get().n, 0);
   const { id } = await commit();
-  env.DB.prepare = prepare;
   for (const response of await Promise.all([send(application(), env), send(application(), env)])) {
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), { id });
@@ -1151,6 +1156,138 @@ test("an empty read after a D1 timeout cannot discard a late commit", async t =>
   await worker.scheduled({}, env);
   assert.equal(db.prepare("SELECT count(*) n FROM notifications").get().n, 0);
 });
+
+for (const [stage, count] of [["insert", 1], ["insert", 2], ["insert", 4], ["quota", 2], ["constraint", 1]]) {
+  test(`late commit at ${stage} with concurrency ${count} yields one receipt and one mail request`, async t => {
+    const { env, db, originals, mail, call } = await fixture(t);
+    const prior = stage === "quota" ? 2 : 0;
+    for (let i = 0; i < prior; i++) assert.equal((await send(application({ title: String(i) }), env)).status, 201);
+    const commit = await delayInsert(env);
+    const prepare = env.DB.prepare;
+    // Hold every retry after its first empty lookup, then commit the timed-out write.
+    const target = stage === "quota" ? "count(*) AS total" : "INSERT INTO applications";
+    let release, waiting = 0;
+    const ready = new Promise(resolve => { release = resolve; });
+    env.DB.prepare = sql => {
+      if (!sql.includes(target)) return prepare(sql);
+      return { bind: (...args) => ({ first: async () => {
+        if (++waiting === count) release(commit());
+        await ready;
+        if (stage === "constraint") throw Error("D1_ERROR: test: SQLITE_CONSTRAINT");
+        return prepare(sql).bind(...args).first();
+      } }) };
+    };
+    const responses = await Promise.all(Array.from({ length: count }, () => send(application(), env)));
+    env.DB.prepare = prepare;
+    assert.equal(waiting, count);
+    const { id } = await ready;
+    for (const response of responses) {
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { id });
+    }
+    assert.equal(mail.length, prior + 1);
+    assert.equal(originals.size, prior + 1);
+    assert.equal((await call("admin/" + id + "/image")).status, 200);
+    const detail = await (await call("admin/" + id)).json();
+    assert.deepEqual(detail.mail, [{ event: "received", state: "accepted", attempts: 1, retry: false }]);
+    assert.equal((await call("admin/" + id + "/retry/received", "")).status, 409);
+    assert.equal((await send(application(), env)).status, 200);
+    if (prior) assert.equal((await send(application({ title: "new" }), env)).status, 429);
+    assert.equal(db.prepare("SELECT count(*) n FROM applications").get().n, prior + 1);
+    assert.equal(mail.length, prior + 1);
+  });
+}
+
+test("late commit after an empty lookup recovers yesterday's application until expiry", async t => {
+  const { env, mail } = await fixture(t);
+  const now = Date.parse("2030-01-01T14:59:59Z");
+  t.mock.method(Date, "now", () => now);
+  const fields = { start: today(), end: today() };
+  const commit = await delayInsert(env, fields);
+  Date.now.mock.mockImplementation(() => now + 1000);
+  const prepare = env.DB.prepare;
+  let winner;
+  env.DB.prepare = sql => {
+    if (!sql.includes("a.fingerprint")) return prepare(sql);
+    return { bind: (...args) => ({ first: async () => {
+      const result = await prepare(sql).bind(...args).first();
+      env.DB.prepare = prepare;
+      winner = await commit();
+      return result;
+    } }) };
+  };
+  const response = await send(application(fields), env);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { id: winner.id });
+  Date.now.mock.mockImplementation(() => now + 30 * day);
+  assert.equal((await send(application(fields), env)).status, 400);
+  assert.equal(mail.length, 1);
+});
+
+test("a recovered receipt does not restart the rolling 24-hour quota", async t => {
+  const { env, originals, mail } = await fixture(t);
+  const now = Date.parse("2030-01-01T14:59:59Z");
+  t.mock.method(Date, "now", () => now);
+  const fields = { start: today(1), end: today(2) };
+  const { id } = await (await send(application(fields), env)).json();
+  Date.now.mock.mockImplementation(() => now + 1000);
+  for (const title of ["two", "three"]) await send(application({ title }), env);
+  Date.now.mock.mockImplementation(() => now + day - 1);
+  assert.deepEqual(await (await send(application(fields), env)).json(), { id });
+  assert.equal((await send(application({ ...fields, title: "four" }), env)).status, 429);
+  Date.now.mock.mockImplementation(() => now + day);
+  assert.equal((await send(application({ ...fields, title: "four" }), env)).status, 201);
+  assert.equal(originals.size, 4);
+  assert.equal(mail.length, 4);
+});
+
+test("applicant retries leave attempted receipt mail to the administrator", async t => {
+  const { env, call, remote, db } = await fixture(t);
+  for (const [status, state] of [[503, "unknown"], [422, "failed"]]) {
+    const fields = { title: state };
+    remote.mockImplementationOnce(() => new Response(null, { status }));
+    const { id } = await (await send(application(fields), env)).json();
+    const count = remote.callCount();
+    const path = "admin/" + id;
+    assert.equal((await send(application(fields), env)).status, 200);
+    assert.equal(remote.callCount(), count);
+    assert.deepEqual((await (await call(path)).json()).mail, [{ event: "received", state, attempts: 1, retry: true }]);
+    assert.equal((await call(path + "/retry/received", "")).status, 204);
+    assert.equal(remote.callCount(), count + 1);
+    db.prepare("UPDATE notifications SET state='sending' WHERE application=?").run(id);
+    assert.equal((await send(application(fields), env)).status, 200);
+    assert.equal(remote.callCount(), count + 1);
+  }
+});
+
+for (const quota of [false, true]) {
+  test(`failed reconciliation after ${quota ? "quota" : "constraint"} rejection cleans the losing upload`, async t => {
+    const { env, db, originals, mail } = await fixture(t);
+    if (quota) {
+      for (const title of ["one", "two"]) await send(application({ title }), env);
+      const put = env.APPLICATIONS.put;
+      env.APPLICATIONS.put = async (...args) => {
+        env.APPLICATIONS.put = put;
+        await send(application({ title: "three" }), env);
+        put(...args);
+      };
+    } else {
+      db.exec("CREATE TRIGGER reject BEFORE INSERT ON applications BEGIN SELECT raise(ABORT, 'test'); END");
+    }
+    const prepare = env.DB.prepare;
+    let attempted = false;
+    env.DB.prepare = sql => {
+      if (sql.includes("INSERT INTO applications")) attempted = true;
+      if (attempted && sql.includes("a.fingerprint")) throw Error("read unavailable");
+      return prepare(sql);
+    };
+    assert.equal((await send(application(), env)).status, 503);
+    assert.ok(attempted);
+    assert.equal(mail.length, quota ? 3 : 0);
+    assert.equal(originals.size, mail.length);
+    assert.deepEqual(new Set(originals.keys()), new Set(db.prepare("SELECT id FROM applications").all().map(row => row.id)));
+  });
+}
 
 test("confirmed quota rejection after upload removes only the losing original", async t => {
   const { env, db, originals, mail } = await fixture(t);

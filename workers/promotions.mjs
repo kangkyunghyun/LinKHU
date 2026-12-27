@@ -177,7 +177,7 @@ async function notify(env, row, event, retry = false) {
     first_attempt=coalesce(first_attempt, ?), last_attempt=?, payload_hash=?
     WHERE application=? AND event=? AND ((attempts=0 AND first_attempt IS NULL)
       OR (payload_hash=? AND first_attempt>?))
-    AND ((?=0 AND state='pending') OR (?=1 AND (state IN ('failed','unknown')
+    AND ((?=0 AND state='pending' AND attempts=0 AND payload_hash IS NULL) OR (?=1 AND (state IN ('failed','unknown')
       OR (state='sending' AND last_attempt<=?) OR (state='pending' AND created<=?))))
     AND EXISTS (SELECT 1 FROM applications WHERE id=application AND expires>? AND policy=?
       AND (event='received' OR event=applications.state)) RETURNING attempts`)
@@ -250,18 +250,24 @@ async function apply(request, env, ctx) {
   const hash = await digest(bytes);
   const fingerprint = await digest(encoder.encode(JSON.stringify([entry, hash])));
   // Check both schema changes before writing to KV. Never expose the status token on a retry.
-  const existing = () => env.DB.prepare(`SELECT a.id, a.token, n.state, n.attempts, n.payload_hash
+  const existing = () => env.DB.prepare(`SELECT a.id, a.token,
+    n.state='pending' AND n.attempts=0 AND n.payload_hash IS NULL AS pending
     FROM applications a LEFT JOIN notifications n ON n.application=a.id AND n.event='received'
     WHERE a.fingerprint=? AND a.policy=? AND a.expires>?`)
     .bind(fingerprint, policy, Date.now()).first();
-  const duplicate = await existing();
-  if (duplicate) {
-    if (duplicate.state === "pending" && !duplicate.attempts && !duplicate.payload_hash) {
-      await notify(env, { id: duplicate.id, token: duplicate.token, email: entry.email }, "received").catch(() => {});
+  async function receipt({ id, token, pending }, status = 200) {
+    if (pending) {
+      await notify(env, { id, token, email: entry.email }, "received").catch(() => {});
     }
-    return reply(200, { id: duplicate.id });
+    return reply(status, { id });
   }
-  if (!period(entry.start, entry.end, expires)) return reply(400);
+  const duplicate = await existing();
+  if (duplicate) return receipt(duplicate);
+  // A prior write can commit after the first lookup, even across KST midnight.
+  if (!period(entry.start, entry.end, expires)) {
+    const winner = await existing();
+    return winner ? receipt(winner) : reply(400);
+  }
 
   // Avoid storing over-quota files. Recheck in the INSERT to serialize races.
   const quota = await env.DB.prepare(`SELECT count(*) AS total,
@@ -269,7 +275,10 @@ async function apply(request, env, ctx) {
       AND name IN ('receipt','decision')) AS triggers FROM applications WHERE email=? AND received>?`)
     .bind(entry.email, received - day).first();
   if (quota.triggers !== 2) return reply(503);
-  if (quota.total >= 3) return reply(429, { limit: "email" });
+  if (quota.total >= 3) {
+    const winner = await existing();
+    return winner ? receipt(winner) : reply(429, { limit: "email" });
+  }
   const id = random();
   const token = random();
   // Unique KV keys avoid overwriting a concurrent winner or extending its expiry.
@@ -303,18 +312,18 @@ async function apply(request, env, ctx) {
       || /^D1_ERROR: .*: SQLITE_CONSTRAINT(?: \(extended: SQLITE_CONSTRAINT_\w+\))?$/.test(error?.message);
     failure = rejected ? "rejected" : "unknown";
   }
-  if (!inserted) {
-    const winner = await existing();
-    // D1 can commit after a timeout, even after an empty primary read.
-    if (failure === "unknown" && !winner) return reply(503);
-    if (winner?.id !== id) {
-      await discard();
-      if (winner) return reply(200, { id: winner.id });
-      return failure ? reply(503) : reply(429, { limit: "email" });
-    }
+  if (inserted) return receipt({ id, token, pending: true }, 201);
+
+  let winner;
+  try {
+    winner = await existing();
+  } finally {
+    // Zero rows and explicit rejections are final even if the lookup throws.
+    // A timeout can still commit unless another request already won.
+    if (winner ? winner.id !== id : failure !== "unknown") await discard();
   }
-  await notify(env, { id, token, email: entry.email }, "received").catch(() => {});
-  return reply(201, { id });
+  if (winner) return receipt(winner, winner.id === id ? 201 : 200);
+  return failure ? reply(503) : reply(429, { limit: "email" });
 }
 
 async function status(request, env) {
