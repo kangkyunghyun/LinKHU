@@ -110,24 +110,30 @@ form.addEventListener("submit", async (event) => {
   }
 });
 
-// Compare each consent with its reviewed text. A notice alone never opens intake.
-const approvedTerms = { cloudflare: "", resend: "" };
+// Pin the entire reviewed block, including the visible date and transfer table.
+const approvedNotice = "";
 function termsMatch(provider) {
   const text = document.getElementById(provider + "-terms")?.textContent.trim();
   const basis = provider === "cloudflare" ? "접수일" : "발송일";
-  return text && text === approvedTerms[provider] && !/미정|미확정|확인 중|TBD|TODO|추후/i.test(text)
-    && /^이전 국가 [가-힣]{2,}(?:, [가-힣]{2,})*\. 보유 기간 (접수일|발송일)부터 30일\.$/.exec(text)?.[1] === basis;
+  return /^이전 국가 [가-힣]{2,}(?:, [가-힣]{2,})*\. 보유 기간 (접수일|발송일)부터 30일\.$/.exec(text)?.[1] === basis;
 }
 
 update();
 section.disabled = false;
 const policy = fields.policy?.value;
-const accepting = form.dataset.open === "true" && /^\d{4}-\d{2}-\d{2}$/.test(policy)
+const consents = form.querySelector("#application-notice:not([hidden]) + #consents");
+const noticeReady = /^\d{4}-\d{2}-\d{2}$/.test(policy)
   && Number.isFinite(Date.parse(policy)) && new Date(policy).toISOString().startsWith(policy)
-  && policy <= fields.start.min && approvedTerms.cloudflare !== approvedTerms.resend
+  && approvedNotice.includes('<time datetime="' + policy + '">' + policy + '</time>')
+  && approvedNotice.includes("<table") && approvedNotice.includes("<tbody>") && approvedNotice.includes("<td>")
+  && !/미정|미확정|확인 중|TBD|TODO|추후|⟦|⟧|<td>(?:\s|&nbsp;)*<\/td>/i.test(approvedNotice)
+  && consents !== null
+  && document.getElementById("application-notice")?.innerHTML.trim() === approvedNotice
   && termsMatch("cloudflare") && termsMatch("resend");
+const accepting = noticeReady && form.dataset.open === "true" && policy <= fields.start.min;
+document.getElementById("agreements").hidden = !noticeReady;
 if (accepting) {
-  document.getElementById("agreements").hidden = false;
+  consents.hidden = false;
   document.getElementById("preparing").hidden = true;
   document.getElementById("instructions").hidden = false;
   submit.disabled = false;
