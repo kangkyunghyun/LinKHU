@@ -59,35 +59,94 @@ async function checkImage() {
 }
 
 fields.image.addEventListener("change", checkImage);
-form.addEventListener("input", () => {
-  retryStart = undefined;
+let generation;
+let pending;
+
+function reconfirm() {
+  fields.consent.checked = fields.transfer.checked = false;
+  generation = undefined;
+  result.textContent = "접수 조건을 다시 확인해 주세요. 안내가 바뀌었다면 새로고침한 뒤 내용을 읽고 두 항목에 다시 동의해 주세요.";
+}
+
+function cancelSubmission() {
+  if (!pending) return;
+  pending.abort();
+  pending = undefined;
+  section.disabled = false;
+  submit.textContent = "홍보 신청 보내기";
+  result.textContent = "입력과 접수 여부를 확인한 뒤 다시 시도해 주세요.";
+}
+
+window.addEventListener("pagehide", () => {
+  cancelSubmission();
+  fields.consent.checked = fields.transfer.checked = false;
+});
+form.addEventListener("input", (event) => {
+  cancelSubmission();
+  if (event?.target !== fields.consent && event?.target !== fields.transfer) retryStart = undefined;
   update();
 });
+
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (!accepting || section.hidden) return;
+  if (!accepting || section.hidden || pending) return;
   update();
   if (section.disabled || !form.reportValidity()) return;
-  const body = new FormData(form);
+  const request = new AbortController();
+  pending = request;
+  const options = {
+    cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer", redirect: "error",
+    signal: request.signal,
+  };
+  const timer = setTimeout(() => request.abort(), 30000);
+  const start = fields.start.value;
+  const unchanged = Array.from(fields).filter(field => field.name).map(field => {
+    const value = field.value;
+    const file = field.files?.[0];
+    return () => field.value === value && field.files?.[0] === file;
+  });
   section.disabled = true;
-  submit.textContent = "보내는 중…";
+  submit.textContent = "접수 확인 중…";
   result.textContent = "";
+  let sent = false;
   try {
-    const response = await fetch(endpoint, {
-      method: "POST", body, credentials: "omit", referrerPolicy: "no-referrer",
-      redirect: "error", signal: AbortSignal.timeout(30000),
-    });
+    const check = await fetch(new URL("/intake", endpoint), options);
+    if (check.status !== 200 || check.redirected || check.headers.get("Cache-Control") !== "no-store"
+      || !/^application\/json(?:;|$)/i.test(check.headers.get("Content-Type"))) throw new Error();
+    const info = await check.json();
+    if (request !== pending) return;
+    request.signal.throwIfAborted();
+    if (Object.keys(info).length !== 2 || typeof info.generation !== "string"
+      || !/^[a-f0-9]{32}$/.test(info.generation)) throw new Error();
+    if (info.policy !== policy || (generation && generation !== info.generation)) return reconfirm();
+    // Disabled controls are excluded from FormData. Recheck before reading the file.
+    section.disabled = false;
+    if (section.hidden || form.dataset.open !== "true" || fields.policy.value !== policy
+      || document.getElementById("application-notice").innerHTML.trim() !== approvedNotice
+      || !unchanged.every(matches => matches())) return reconfirm();
+    if (!form.reportValidity()) return;
+    generation = info.generation;
+    const body = new FormData(form);
+    if (request !== pending) return;
+    body.set("generation", generation);
+    section.disabled = true;
+    submit.textContent = "보내는 중…";
+    sent = true;
+    const response = await fetch(endpoint, { ...options, method: "POST", body });
+    if (request !== pending) return;
     if (response.status === 429) {
       const limit = await response.json().catch(() => null);
+      if (request !== pending) return;
       result.textContent = limit?.limit === "email"
         ? "같은 이메일로는 24시간에 3건까지 신청할 수 있어요. 최근 3건 중 첫 신청에서 24시간이 지난 뒤 다시 시도해 주세요."
         : "요청 한도에 도달했어요. 1분 뒤 다시 시도해 주세요.";
     } else if (response.status === 409) {
-      result.textContent = "개인정보 처리방침이 바뀌었어요. 페이지를 새로고침하고 변경된 내용을 확인한 뒤 다시 신청해 주세요.";
+      reconfirm();
     } else if ([400, 413, 415].includes(response.status)) {
       result.textContent = "입력한 주소, 날짜, 이메일과 이미지 형식 및 크기를 확인해 주세요.";
     } else if (response.ok) {
       const { id } = await response.json();
+      if (request !== pending) return;
       if (!/^[a-f0-9]{64}$/.test(id)) throw new Error();
       retryStart = undefined;
       form.reset();
@@ -100,13 +159,21 @@ form.addEventListener("submit", async (event) => {
       throw new Error();
     }
   } catch {
-    // Keep an unchanged retry valid if midnight in Korea passed during the request.
-    retryStart = fields.start.value;
+    if (request !== pending) return;
+    if (!sent) {
+      result.textContent = "접수 가능 여부를 확인할 수 없어 신청서를 보내지 않았어요. 잠시 후 다시 시도해 주세요.";
+      return;
+    }
+    retryStart = start;
     result.textContent = "접수 여부를 확인할 수 없어요. 입력 내용은 그대로 두고 잠시 후 다시 보내 주세요.";
   } finally {
-    submit.textContent = "홍보 신청 보내기";
-    section.disabled = section.hidden;
-    result.focus();
+    clearTimeout(timer);
+    if (request === pending) {
+      pending = undefined;
+      submit.textContent = "홍보 신청 보내기";
+      section.disabled = section.hidden;
+      result.focus();
+    }
   }
 });
 

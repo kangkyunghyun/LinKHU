@@ -72,7 +72,7 @@ const png = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAABCAYAAAD5PA/NAAAADElEQVR4AWJiQAMAAAA
 function application(changes = {}) {
   const data = new FormData();
   const values = {
-    title: item.title, category: item.category, url: item.url, description: "소개",
+    generation: testGeneration, title: item.title, category: item.category, url: item.url, description: "소개",
     start: today(), end: today(9), email: "a@example.org",
     image: new Blob([Buffer.from(png, "base64")], { type: "image/png" }),
     consent: "yes", transfer: "yes", policy: testPolicy, ...changes,
@@ -90,6 +90,7 @@ async function send(body, env, method = "POST", source = origin) {
 }
 
 const allow = { limit: async () => ({ success: true }) };
+const testGeneration = "1".repeat(32);
 const testPolicy = "2000-01-01";
 
 const day = 86400000;
@@ -275,17 +276,22 @@ function checkNotice(html, policy, source) {
   }
 }
 
-function applicationScreen(open, effective, content, source, fetch) {
+function metadata(generation = testGeneration, policy = testPolicy) {
+  return Response.json({ policy, generation }, { headers: { "Cache-Control": "no-store" } });
+}
+
+function applicationScreen(open, effective, content, source, fetch, check = () => metadata()) {
   const field = { value: "", setCustomValidity() {}, addEventListener() {} };
   const parts = { fieldset: { disabled: true }, button: { disabled: true }, ".picture img": { removeAttribute() {} } };
   parts["#application-notice:not([hidden]) + #consents"] = { hidden: true };
-  const elements = { policy: { value: effective }, image: field, title: field, url: field, description: field, start: {}, end: {} };
+  const elements = { consent: { checked: true }, transfer: { checked: true }, policy: { value: effective }, image: field, title: { ...field, name: "title" }, url: field, description: field, start: {}, end: {} };
+  elements[Symbol.iterator] = function* () { yield* Object.values(elements); };
   const listeners = {};
   const form = {
     dataset: { open }, elements, reset() {},
     querySelector: (key) => parts[key] ?? null,
     addEventListener: (key, fn) => { listeners[key] = fn; },
-    reportValidity: () => true,
+    reportValidity: () => elements.consent.checked && elements.transfer.checked,
   };
   const ids = { "application-notice": { innerHTML: content } };
   for (const id of ["cloudflare-terms", "resend-terms"]) {
@@ -293,10 +299,12 @@ function applicationScreen(open, effective, content, source, fetch) {
   }
   const review = require("node:vm").runInNewContext(source + "\n({ approvedNotice, noticeReady, consents })", {
     document: { querySelector: () => form, getElementById: (id) => ids[id] ??= { focus() {} } },
-    FormData: class {}, URL, AbortSignal, Date, fetch,
+    window: { addEventListener: (key, fn) => { listeners[key] = fn; } },
+    FormData: class extends FormData { constructor() { super(); } }, URL, AbortController, Date, setTimeout, clearTimeout,
+    fetch: (url, options) => options.method === "POST" ? fetch(url, options) : check(url, options),
   });
   assert.equal(parts.fieldset.disabled, false);
-  return { button: parts.button, elements, ids, listeners, ...review };
+  return { form, button: parts.button, elements, ids, listeners, ...review };
 }
 
 const promoteDir = path.join(__dirname, "../landing/promote");
@@ -394,17 +402,19 @@ test("promotion applications only submit after explicit activation", async () =>
     ["true", testPolicy, { cloudflare: "미정", resend }, false],
     ["true", testPolicy, exampleTerms, true],
   ]) {
-    let calls = 0;
+    let calls = 0, checks = 0;
     const { button, ids, listeners } = applicationScreen(open, effective, exampleNotice(terms), reviewed, async () => {
       calls++;
       return Response.json({ limit: "email" }, { status: 429 });
-    });
+    }, () => { checks++; return metadata(); });
+    assert.equal(checks, 0);
     assert.equal(button.disabled, !enabled);
     assert.equal(calls, 0);
     let prevented = false;
     await listeners.submit({ preventDefault() { prevented = true; } });
     assert.equal(prevented, true);
     assert.equal(calls, Number(enabled));
+    assert.equal(checks, Number(enabled));
     if (enabled) {
       assert.match(ids.result.textContent, /24시간/);
       assert.doesNotMatch(ids.result.textContent, /1분/);
@@ -448,6 +458,7 @@ async function fixture(t, nullablePolicy = false) {
   const db = new DatabaseSync(":memory:");
   const schema = fs.readFileSync(path.join(__dirname, "../workers/promotions.sql"), "utf8");
   db.exec(nullablePolicy ? schema.replace("policy TEXT NOT NULL", "policy TEXT") : schema);
+  db.prepare("UPDATE intake SET generation=?").run(testGeneration);
   const originals = new Map();
   const mail = [];
   const env = {
@@ -1568,5 +1579,512 @@ test("older attempts without a matching request hash cannot be resent within 23 
     assert.equal(remote.callCount(), 2);
     assert.ok((await (await call(path)).json()).mail.every(item => !item.retry));
     assert.ok(db.prepare("SELECT attempts FROM notifications").all().every(row => row.attempts === 1));
+  }
+});
+
+test("intake check exposes only policy and generation, with its own rate limit key", async t => {
+  const { env, call, db, originals, mail } = await fixture(t);
+  const keys = [];
+  env.RATE_LIMITER = { limit: async ({ key }) => ({ success: !keys.includes(key) && keys.push(key) }) };
+  const response = await call("intake", undefined, null);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("Cache-Control"), "no-store");
+  const meta = await response.json();
+  assert.deepEqual(Object.keys(meta).sort(), ["generation", "policy"]);
+  assert.match(meta.generation, /^[a-f0-9]{32}$/);
+  assert.equal(meta.policy, testPolicy);
+  assert.equal((await call("intake", undefined, null)).status, 429);
+  assert.equal((await call("intake", undefined, null, null)).status, 403);
+  assert.equal((await call("intake", "")).status, 405);
+  assert.equal((await call("intake?q=1")).status, 404);
+  assert.equal(mail.length + originals.size, 0);
+  assert.equal((await send(application(), env)).status, 201);
+  assert.equal(keys.length, 2);
+  env.RATE_LIMITER = allow;
+  env.PROMOTIONS_ENABLED = "false";
+  assert.equal((await call("intake")).status, 503);
+  env.PROMOTIONS_ENABLED = "true";
+  const store = env.APPLICATIONS;
+  delete env.APPLICATIONS;
+  assert.equal((await call("intake")).status, 503);
+  env.APPLICATIONS = store;
+  const legacy = application();
+  legacy.delete("generation");
+  assert.equal((await send(legacy, env)).status, 409);
+  db.exec("DROP TRIGGER rotate_intake");
+  assert.equal((await call("intake")).status, 503);
+  assert.equal((await send(application({ title: "two" }), env)).status, 503);
+  assert.equal(originals.size, 1);
+});
+
+// These operations run only on the in-memory fixture. No management route is added.
+function restrictionCase({ db, originals }) {
+  const row = id => db.prepare("SELECT * FROM applications WHERE id=?").get(id);
+  const notices = id => db.prepare("SELECT * FROM notifications WHERE application=? ORDER BY event").all(id);
+  const generation = () => db.prepare("SELECT generation FROM intake").get().generation;
+  const restrict = ({ id, received, restriction }, next) => db.prepare(`UPDATE applications SET restriction=?
+    WHERE id=? AND received=? AND restriction=? AND (restriction='none' OR restriction='publication' AND ?='stopped')`)
+    .run(next, id, received, restriction, next).changes;
+  function erase({ id, received }) {
+    assert.equal(originals.has(id), false);
+    return db.prepare(`DELETE FROM applications WHERE id=? AND received=? AND restriction='stopped'
+      AND EXISTS (SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='rotate_intake')
+      AND NOT EXISTS (SELECT 1 FROM notifications WHERE application=applications.id AND state IN ('sending','unknown'))`)
+      .run(id, received).changes;
+  }
+  return { row, notices, generation, restrict, erase };
+}
+
+test("intake migration of the empty prior schema matches a fresh installation", () => {
+  const { DatabaseSync } = require("node:sqlite");
+  const sql = fs.readFileSync(path.join(__dirname, "../workers/promotions.sql"), "utf8");
+  const offset = sql.indexOf("-- Intake safeguards.");
+  assert.ok(offset > 0);
+  const fresh = new DatabaseSync(":memory:");
+  const prior = new DatabaseSync(":memory:");
+  const definitions = db => db.prepare("SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name").all();
+  try {
+    fresh.exec(sql);
+    prior.exec(sql.slice(0, offset));
+    assert.equal(definitions(prior).length, 6);
+    prior.exec(sql.slice(offset));
+    assert.deepEqual(definitions(prior), definitions(fresh));
+    for (const db of [fresh, prior]) {
+      assert.equal(db.prepare("SELECT count(*) n FROM applications").get().n, 0);
+      assert.equal(db.prepare("SELECT count(*) n FROM notifications").get().n, 0);
+      assert.equal(db.prepare("SELECT count(*) n FROM intake").get().n, 1);
+      assert.throws(() => db.exec(sql.slice(offset)));
+    }
+  } finally {
+    prior.close();
+    fresh.close();
+  }
+});
+
+test("publication restriction preserves the decision while processing stop blocks only its own row", async t => {
+  const f = await fixture(t);
+  const { env, call, originals, mail, db, worker } = f;
+  const { row, notices, restrict, generation } = restrictionCase(f);
+  env.PUBLIC_FEED_ENABLED = "true";
+  const paths = [];
+  for (const title of ["one", "two", "three"]) {
+    const { id } = await (await send(application({ title }), env)).json();
+    const path = "admin/" + id;
+    await call(path + "/review", "");
+    assert.equal((await call(path + "/approve", approval())).status, 204);
+    paths.push(row(id));
+  }
+  const [a, b, c] = paths;
+  const path = "admin/" + a.id;
+  const own = () => call("status", a.token, null);
+  const list = async () => (await call("promotions")).json();
+  const log = notices(a.id);
+  const other = notices(b.id);
+  assert.equal(restrict({ ...a, received: a.received + 1 }, "stopped"), 0);
+  assert.equal(restrict({ ...a, id: a.id.slice(0, 12) }, "stopped"), 0);
+  assert.equal((await list()).length, 3);
+  assert.equal(restrict(a, "publication"), 1);
+  assert.equal(restrict(a, "stopped"), 0);
+  assert.equal((await (await own()).json()).state, "approved");
+  assert.equal((await (await call(path)).json()).state, "approved");
+  assert.equal((await call(path + "/image")).status, 200);
+  env.PUBLIC_FEED_ENABLED = "false";
+  env.PUBLIC_FEED_ENABLED = "true";
+  assert.equal((await list()).length, 2);
+  assert.equal((await call("promotions/" + a.public_id + ".png")).status, 404);
+  assert.equal(restrict(row(a.id), "stopped"), 1);
+  for (const [suffix, body] of [[""], ["/image"], ["/review", ""], ["/approve", approval()],
+    ["/reject", "test"], ["/withdraw", ""], ["/retry/received", ""], ["/retry/approved", ""]]) {
+    assert.equal((await call(path + suffix, body)).status, 404);
+  }
+  assert.equal((await own()).status, 404);
+  assert.equal((await (await call("admin")).json()).length, 2);
+  assert.equal((await send(application({ title: "one" }), env)).status, 409);
+  assert.equal((await send(application({ title: "four" }), env)).status, 429);
+  assert.deepEqual(notices(a.id), log);
+  assert.deepEqual({ ...row(a.id) }, { ...a, restriction: "stopped" });
+  assert.equal(generation(), testGeneration);
+  assert.equal(originals.size, 3);
+  db.prepare("UPDATE applications SET expires=0 WHERE id=?").run(c.id);
+  await worker.scheduled({}, env);
+  assert.equal(row(c.id), undefined);
+  assert.deepEqual(row(b.id), b);
+  assert.deepEqual(notices(b.id), other);
+  assert.equal((await call("status", b.token, null)).status, 200);
+  assert.equal((await call("promotions/" + b.public_id + ".png")).status, 200);
+  assert.equal(mail.length, 6);
+});
+
+test("only confirmed erasure rotates intake and fences late inserts without changing other fingerprints", async t => {
+  const f = await fixture(t);
+  const { db, env, originals, mail, call } = f;
+  const { row, notices, restrict, erase, generation } = restrictionCase(f);
+  const { id: b } = await (await send(application({ title: "other" }), env)).json();
+  const keep = row(b);
+  const history = notices(b);
+  const late = await delayInsert(env);
+  const { id } = await (await send(application(), env)).json();
+  const a = row(id);
+  assert.equal(restrict(a, "stopped"), 1);
+  originals.delete(id);
+  assert.equal(erase({ ...a, received: a.received + 1 }), 0);
+  assert.equal(generation(), testGeneration);
+  db.exec("CREATE TRIGGER interrupt BEFORE UPDATE ON intake BEGIN SELECT raise(ABORT,'busy'); END");
+  assert.throws(() => erase(a));
+  assert.ok(row(id));
+  assert.equal(notices(id).length, 1);
+  assert.equal(generation(), testGeneration);
+  db.exec("DROP TRIGGER interrupt");
+  assert.equal(erase(a), 1);
+  const next = generation();
+  assert.notEqual(next, testGeneration);
+  assert.equal(erase(a), 0);
+  assert.equal(generation(), next);
+  assert.equal(row(id), undefined);
+  assert.equal(notices(id).length, 0);
+  assert.equal(await late(), undefined);
+  const count = originals.size;
+  assert.equal((await send(application(), env)).status, 409);
+  assert.equal(originals.size, count);
+  assert.equal((await call("status", a.token, null)).status, 404);
+  assert.deepEqual(await (await send(application({ title: "other", generation: next }), env)).json(), { id: b });
+  assert.deepEqual(row(b), keep);
+  assert.deepEqual(notices(b), history);
+  assert.equal(mail.length, 2);
+  const fresh = await send(application({ generation: next }), env);
+  assert.equal(fresh.status, 201);
+  assert.notEqual((await fresh.json()).id, id);
+  assert.equal(mail.length, 3);
+});
+
+test("intake rotation after KV put rejects the final insert and releases the losing upload", async t => {
+  const f = await fixture(t);
+  const { env, originals, mail } = f;
+  const { row, restrict, erase } = restrictionCase(f);
+  const { id } = await (await send(application(), env)).json();
+  const a = row(id);
+  const put = env.APPLICATIONS.put;
+  env.APPLICATIONS.put = (...args) => {
+    put(...args);
+    assert.equal(restrict(a, "stopped"), 1);
+    originals.delete(id);
+    assert.equal(erase(a), 1);
+  };
+  assert.equal((await send(application({ title: "other" }), env)).status, 409);
+  assert.equal(originals.size, 0);
+  assert.equal(mail.length, 1);
+});
+
+test("a stop after a receipt claim prevents sending, including retries", async t => {
+  const f = await fixture(t);
+  const { env, db, mail, call } = f;
+  const { row, restrict, notices } = restrictionCase(f);
+  const prepare = env.DB.prepare;
+  const pause = Promise.withResolvers();
+  const claimed = Promise.withResolvers();
+  env.DB.prepare = sql => {
+    if (!sql.includes("SET state='sending'")) return prepare(sql);
+    return { bind: (...args) => ({ first: async () => {
+      const result = await prepare(sql).bind(...args).first();
+      claimed.resolve();
+      await pause.promise;
+      return result;
+    } }) };
+  };
+  const request = send(application(), env);
+  await claimed.promise;
+  const { id } = db.prepare("SELECT id FROM applications").get();
+  assert.equal(notices(id)[0].state, "sending");
+  assert.equal(restrict(row(id), "stopped"), 1);
+  pause.resolve();
+  assert.equal((await request).status, 409);
+  assert.equal((await call("admin/" + id + "/retry/received", "")).status, 404);
+  assert.equal(mail.length, 0);
+  assert.equal(notices(id)[0].state, "failed");
+});
+
+test("an in-flight provider result survives a stop and cannot be erased or retried while unknown", async t => {
+  const f = await fixture(t);
+  const { env, originals, call, remote } = f;
+  const { row, restrict, notices, erase, generation } = restrictionCase(f);
+  const { id } = await (await send(application(), env)).json();
+  const a = row(id);
+  const pending = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  remote.mockImplementation(async () => { started.resolve(); return pending.promise; });
+  await call("admin/" + id + "/review", "");
+  const decision = call("admin/" + id + "/reject", "test");
+  await started.promise;
+  assert.equal(restrict(a, "stopped"), 1);
+  originals.delete(id);
+  assert.equal(erase(a), 0);
+  pending.reject(Error("unknown"));
+  assert.equal((await decision).status, 404);
+  assert.equal(notices(id).find(n => n.event === "rejected").state, "unknown");
+  assert.equal(erase(a), 0);
+  assert.equal(generation(), testGeneration);
+  assert.equal((await call("admin/" + id + "/retry/rejected", "")).status, 404);
+  assert.equal(remote.callCount(), 2);
+});
+
+test("a late original or stale publication read is not returned after a stop", async t => {
+  const f = await fixture(t);
+  const { env, call, originals } = f;
+  const { row, restrict } = restrictionCase(f);
+  env.PUBLIC_FEED_ENABLED = "true";
+  const { id } = await (await send(application(), env)).json();
+  const path = "admin/" + id;
+  await call(path + "/review", "");
+  await call(path + "/approve", approval());
+  const a = row(id);
+  const prepare = env.DB.prepare;
+  env.DB.prepare = sql => {
+    if (!sql.includes("SELECT publication FROM")) return prepare(sql);
+    return { bind: (...args) => ({ first: async () => {
+      const old = await prepare(sql).bind(...args).first();
+      restrict(a, "publication");
+      return old;
+    } }) };
+  };
+  assert.equal((await call("promotions/" + a.public_id + ".png")).status, 404);
+  env.APPLICATIONS.get = () => {
+    restrict(row(id), "stopped");
+    return originals.get(id).value;
+  };
+  assert.equal((await call(path + "/image")).status, 404);
+});
+
+test("a stopped pending receipt never sends but an unrelated pending receipt recovers", async t => {
+  const f = await fixture(t);
+  const { mail, env, originals } = f;
+  const { row, restrict, notices, generation, erase } = restrictionCase(f);
+  const a = await (await delayInsert(env, { title: "one" }))();
+  const b = await (await delayInsert(env, { title: "two" }))();
+  const prior = row(a.id);
+  restrict(prior, "stopped");
+  assert.equal((await send(application({ title: "one" }), env)).status, 409);
+  assert.equal(notices(a.id)[0].attempts, 0);
+  originals.delete(a.id);
+  assert.equal(erase(prior), 1);
+  const res = await send(application({ title: "two", generation: generation() }), env);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { id: b.id });
+  assert.equal(mail.length, 1);
+});
+
+test("only a successful fresh intake check can precede a valid submission", async () => {
+  const source = withApproval(formScript, exampleNotice());
+  const posts = [], checks = [];
+  const responses = [
+    () => { throw Error("offline"); }, () => new Response(null, { status: 503 }),
+    () => new Response(null, { status: 429 }), () => Response.json({ generation: testGeneration, policy: testPolicy }),
+    () => metadata("invalid"), () => Response.redirect("https://example.org/"),
+    () => Response.json({ policy: testPolicy, generation: testGeneration, open: false }, { headers: { "Cache-Control": "no-store" } }),
+    () => metadata(testGeneration, today(1)),
+  ];
+  const screen = applicationScreen("true", testPolicy, exampleNotice(), source,
+    (_, options) => posts.push(options), (url, options) => {
+      checks.push(url);
+      assert.equal(url.pathname, "/intake");
+      assert.equal(url.search, "");
+      assert.equal(options.body, undefined);
+      assert.equal(options.credentials, "omit");
+      assert.equal(options.referrerPolicy, "no-referrer");
+      assert.equal(options.redirect, "error");
+      assert.equal(options.cache, "no-store");
+      return responses.shift()();
+    });
+  const submit = () => screen.listeners.submit({ preventDefault() {} });
+  screen.elements.transfer.checked = false;
+  await submit();
+  assert.equal(checks.length, 0);
+  screen.elements.transfer.checked = true;
+  for (let i = 0; i < 8; i++) await submit();
+  assert.equal(checks.length, 8);
+  assert.equal(posts.length, 0);
+  assert.equal(screen.elements.consent.checked || screen.elements.transfer.checked, false);
+});
+
+test("intake retries never refresh a generation without both consents again", async () => {
+  let next = testGeneration, checks = 0;
+  const posts = [];
+  const screen = applicationScreen("true", testPolicy, exampleNotice(), withApproval(formScript, exampleNotice()),
+    (_, options) => {
+      posts.push(options.body.get("generation"));
+      return new Response(null, { status: posts.length === 1 ? 503 : 409 });
+    }, () => { checks++; return metadata(next); });
+  const submit = () => screen.listeners.submit({ preventDefault() {} });
+  screen.elements.title.value = "keep";
+  await submit();
+  next = "2".repeat(32);
+  await submit();
+  assert.equal(screen.elements.title.value, "keep");
+  assert.equal(screen.elements.consent.checked || screen.elements.transfer.checked, false);
+  await submit();
+  screen.elements.consent.checked = true;
+  await submit();
+  assert.deepEqual(posts, [testGeneration]);
+  screen.elements.transfer.checked = true;
+  await submit();
+  assert.equal(checks, 3);
+  assert.deepEqual(posts, [testGeneration, next]);
+  assert.equal(screen.elements.consent.checked || screen.elements.transfer.checked, false);
+});
+
+test("an old intake response cannot send after editing or leaving the page", async () => {
+  for (const event of ["pagehide", "input"]) {
+    const pending = Promise.withResolvers();
+    let checks = 0, posts = 0;
+    const screen = applicationScreen("true", testPolicy, exampleNotice(), withApproval(formScript, exampleNotice()),
+      () => posts++, () => { checks++; return pending.promise; });
+    const submit = () => screen.listeners.submit({ preventDefault() {} });
+    const first = submit();
+    await submit();
+    screen.listeners[event]();
+    pending.resolve(metadata());
+    await first;
+    assert.equal(checks, 1);
+    assert.equal(posts, 0);
+  }
+});
+
+test("a late intake response cannot submit a silently changed form or notice", async () => {
+  for (const change of [
+    screen => { screen.elements.title.value = "changed"; },
+    screen => { screen.form.dataset.open = "false"; },
+    screen => { screen.ids["application-notice"].innerHTML = ""; },
+  ]) {
+    const pending = Promise.withResolvers();
+    let posts = 0;
+    const screen = applicationScreen("true", testPolicy, exampleNotice(), withApproval(formScript, exampleNotice()),
+      () => posts++, () => pending.promise);
+    const first = screen.listeners.submit({ preventDefault() {} });
+    change(screen);
+    pending.resolve(metadata());
+    await first;
+    assert.equal(posts, 0);
+    assert.equal(screen.elements.consent.checked || screen.elements.transfer.checked, false);
+  }
+});
+
+test("a generation change does not lose a valid retry date across Korean midnight", async t => {
+  const now = Date.parse("2030-01-01T14:59:59Z");
+  t.mock.method(Date, "now", () => now);
+  let value = testGeneration;
+  const screen = applicationScreen("true", testPolicy, exampleNotice(), withApproval(formScript, exampleNotice()),
+    () => new Response(null, { status: 503 }), () => metadata(value));
+  screen.elements.start.value = today();
+  const submit = () => screen.listeners.submit({ preventDefault() {} });
+  await submit();
+  Date.now.mock.mockImplementation(() => now + 1000);
+  value = "2".repeat(32);
+  await submit();
+  for (const field of [screen.elements.consent, screen.elements.transfer]) {
+    assert.equal(field.checked, false);
+    field.checked = true;
+    screen.listeners.input({ target: field });
+  }
+  assert.equal(screen.elements.start.min, today(-1));
+  screen.listeners.input({ target: screen.elements.title });
+  assert.equal(screen.elements.start.min, today());
+});
+
+test("stopping before a decision or initial claim prevents new mail", async t => {
+  for (const stage of ["UPDATE applications SET state=", "SET state='sending'"]) {
+    const f = await fixture(t);
+    const { env, mail, call } = f;
+    const { row, restrict, notices } = restrictionCase(f);
+    const { id } = await (await send(application(), env)).json();
+    await call("admin/" + id + "/review", "");
+    const prepare = env.DB.prepare;
+    env.DB.prepare = sql => {
+      if (sql.includes(stage)) {
+        env.DB.prepare = prepare;
+        restrict(row(id), "stopped");
+      }
+      return prepare(sql);
+    };
+    const response = await call("admin/" + id + "/reject", "test");
+    assert.equal(response.status, stage.startsWith("UPDATE") ? 409 : 404);
+    assert.equal(mail.length, 1);
+    assert.equal(notices(id).some(n => n.event === "rejected" && n.attempts), false);
+  }
+});
+
+test("a stale check before KV or an unavailable last read never grants access", async t => {
+  const f = await fixture(t);
+  const { env, originals, mail, call } = f;
+  const { row, restrict, erase } = restrictionCase(f);
+  const { id } = await (await send(application(), env)).json();
+  const a = row(id);
+  const prepare = env.DB.prepare;
+  env.DB.prepare = sql => {
+    if (sql.startsWith("SELECT restriction")) throw Error("unavailable");
+    return prepare(sql);
+  };
+  assert.equal((await call("status", a.token, null)).status, 503);
+  assert.equal((await call("admin/" + id + "/image")).status, 503);
+  env.DB.prepare = sql => {
+    if (sql.includes("count(*) AS total")) {
+      env.DB.prepare = prepare;
+      restrict(a, "stopped");
+      originals.delete(id);
+      erase(a);
+    }
+    return prepare(sql);
+  };
+  let puts = 0;
+  env.APPLICATIONS.put = () => puts++;
+  assert.equal((await send(application({ title: "other" }), env)).status, 409);
+  assert.equal(puts, 0);
+  assert.equal(mail.length, 1);
+});
+
+test("a stopped row still expires naturally and a failed rotation cannot lose the row", async t => {
+  const f = await fixture(t);
+  const { env, worker, db, originals } = f;
+  const { row, restrict, notices, generation } = restrictionCase(f);
+  const { id } = await (await send(application(), env)).json();
+  const a = row(id);
+  restrict(a, "stopped");
+  assert.equal(originals.get(id).options.expiration, Math.floor(a.expires / 1000));
+  t.mock.method(Date, "now", () => a.expires);
+  db.exec("SAVEPOINT unavailable; DELETE FROM intake");
+  await assert.rejects(worker.scheduled({}, env));
+  assert.equal(row(id).restriction, "stopped");
+  assert.equal(notices(id).length, 1);
+  db.exec("ROLLBACK TO unavailable");
+  await worker.scheduled({}, env);
+  assert.equal(row(id), undefined);
+  assert.equal(notices(id).length, 0);
+  assert.notEqual(generation(), testGeneration);
+});
+
+test("a late stop removes stale results from the admin list and feed, keeping other rows", async t => {
+  const f = await fixture(t);
+  const { env, call } = f;
+  const { row, restrict } = restrictionCase(f);
+  env.PUBLIC_FEED_ENABLED = "true";
+  const entries = [];
+  for (const title of ["one", "two"]) {
+    const { id } = await (await send(application({ title }), env)).json();
+    await call("admin/" + id + "/review", "");
+    await call("admin/" + id + "/approve", approval());
+    entries.push(row(id));
+  }
+  const [a, b] = entries;
+  const prepare = env.DB.prepare;
+  for (const [path, stop, keep] of [["promotions", "publication", b.public_id], ["admin", "stopped", b.id]]) {
+    env.DB.prepare = sql => {
+      env.DB.prepare = prepare;
+      return { bind: (...args) => ({ all: async () => {
+        const snapshot = await prepare(sql).bind(...args).all();
+        assert.equal(restrict(row(a.id), stop), 1);
+        return snapshot;
+      } }) };
+    };
+    const response = await call(path);
+    assert.equal(response.status, 200);
+    assert.deepEqual((await response.json()).map(item => item.id), [keep]);
   }
 });

@@ -52,3 +52,21 @@ WHEN NEW.state IN ('approved', 'rejected', 'withdrawn')
 BEGIN
   INSERT INTO notifications(application, event, created) VALUES (NEW.id, NEW.state, unixepoch() * 1000);
 END;
+
+-- Intake safeguards. Apply only this suffix once to the verified empty prior schema.
+ALTER TABLE applications ADD COLUMN restriction TEXT NOT NULL DEFAULT 'none'
+  CHECK (restriction IN ('none', 'publication', 'stopped'));
+
+CREATE TABLE intake (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  generation TEXT NOT NULL CHECK (length(generation) = 32 AND generation NOT GLOB '*[^0-9a-f]*')
+);
+INSERT INTO intake VALUES (1, lower(hex(randomblob(16))));
+
+-- A late INSERT must never see a deleted fingerprint with the previous generation.
+CREATE TRIGGER rotate_intake AFTER DELETE ON applications
+WHEN OLD.restriction = 'stopped'
+BEGIN
+  UPDATE intake SET generation = lower(hex(randomblob(16))) WHERE singleton = 1;
+  SELECT CASE WHEN changes() != 1 THEN raise(ABORT, 'missing intake generation') END;
+END;
