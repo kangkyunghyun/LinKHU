@@ -203,12 +203,19 @@ const exampleTerms = {
   resend: "이전 국가 시험국. 보유 기간 발송일부터 30일.",
 };
 
+const consentLabels = {
+  consent: "개인정보 수집과 이용, 승인된 홍보물 공개에 동의합니다. (필수)",
+  transfer: "신청 자료와 안내 메일의 국외 이전에 동의합니다. (필수)",
+};
+
+const exampleRecovery = "Free 데이터베이스 복구용 사본 최대 7일";
+
 function exampleNotice({ cloudflare, resend } = exampleTerms, date = testPolicy) {
   return '<p>시행일 <time datetime="' + date + '">' + date + '</time></p>'
     + '<p>수집과 이용 안내. 거부와 철회 방법.</p>'
     + '<p>sar@cloudflare.com <span id="cloudflare-terms">' + cloudflare + '</span></p>'
     + '<p>support@resend.com <span id="resend-terms">' + resend + '</span></p>'
-    + '<table><tbody><tr><td>가상국</td><td>복구 7일</td></tr>'
+    + '<table><tbody><tr><td>가상국</td><td>' + exampleRecovery + '</td></tr>'
     + '<tr><td>시험국</td><td>발송일부터 30일</td></tr></tbody></table>';
 }
 
@@ -224,10 +231,11 @@ function checkNotice(html, policy, source) {
   const block = /<section id="application-notice">([\s\S]*?)<\/section>/;
   const content = agreements.match(block)[1].trim();
   assert.match(agreements, /<\/section>\s*<div id="consents" hidden>/);
-  const checks = agreements.split('<div id="consents" hidden>')[1].match(/<label class="check">[^<]*<input[^>]*>[^<]+<\/label>/g);
-  assert.equal(checks.length, 2);
-  for (const [index, name] of ["consent", "transfer"].entries()) {
-    assert.ok(checks[index].includes('<input type="checkbox" name="' + name + '" value="yes" required>'));
+  const checks = agreements.split('<div id="consents" hidden>')[1].split("</div>")[0].trim();
+  const expected = Object.entries(consentLabels).map(([name, label]) =>
+    `<label class="check"><input type="checkbox" name="${name}" value="yes" required>${label}</label>`);
+  assert.equal(checks.replace(/>\s+</g, "><"), expected.join(""));
+  for (const name of Object.keys(consentLabels)) {
     assert.equal(html.split('name="' + name + '"').length, 2);
   }
   assert.equal(html.split('name="policy"').length, 2);
@@ -240,11 +248,15 @@ function checkNotice(html, policy, source) {
     assert.equal(open, "false");
     assert.match(announcement, /^>홍보 기능 관련 변경 예고 \(시행일 미정\)<\/h3>/);
     assert.doesNotMatch(announcement + agreements, /data-effective|<table|<time|id="(?:cloudflare|resend)-terms">[^<]/);
+    for (const text of [announcement, agreements]) {
+      assert.match(text.replace(/\s+/g, " "), /데이터베이스 복구용 사본[^.]*요금제[^.]*최대 30일/);
+    }
     assert.equal(screen.button.disabled, true);
     assert.equal(screen.ids.agreements.hidden, true);
     return;
   }
   assert.equal(screen.noticeReady, true);
+  assert.equal(content, screen.approvedNotice);
   assert.equal(screen.ids.agreements.hidden, false);
   assert.equal(screen.button.disabled, open !== "true");
   assert.equal(screen.consents.hidden, open !== "true");
@@ -292,11 +304,24 @@ const formPage = fs.readFileSync(path.join(promoteDir, "index.html"), "utf8");
 const privacyPage = fs.readFileSync(path.join(promoteDir, "../privacy/index.html"), "utf8");
 const formScript = fs.readFileSync(path.join(promoteDir, "promote.js"), "utf8");
 
+function rejectWrongLabels(html, policy, source) {
+  const { consent, transfer } = consentLabels;
+  for (const [first, second] of [
+    [consent, consent], [transfer, transfer], [transfer, consent],
+    ["", transfer], [consent, ""], [" ", transfer], [consent, " "],
+  ]) {
+    const changed = html.replace(/(name="(consent|transfer)" value="yes" required>)[^<]+/g,
+      (_, input, name) => input + (name === "consent" ? first : second));
+    assert.throws(() => checkNotice(changed, policy, source), assert.AssertionError);
+  }
+}
+
 test("check the published notice on both pages even before intake opens", () => {
   assert.match(formPage, /form-action 'none'/);
   assert.match(formPage, /<fieldset disabled>/);
   assert.match(formPage, /<button type="submit" disabled>/);
   checkNotice(formPage, privacyPage, formScript);
+  rejectWrongLabels(formPage, privacyPage, formScript);
 });
 
 test("the approved explanation and transfer table precede both opt-ins", () => {
@@ -310,6 +335,9 @@ test("the approved explanation and transfer table precede both opt-ins", () => {
   for (const open of ["false", "true"]) {
     const html = form.replace(/data-open="\w+"/, 'data-open="' + open + '"');
     checkNotice(html, policy, source);
+    rejectWrongLabels(html, policy, source);
+    const differentApproval = withApproval(formScript, approved.replace("7일", "30일"));
+    assert.throws(() => checkNotice(html, policy, differentApproval), assert.AssertionError);
     for (const changed of [
       approved.replace("7일", "30일"), approved.replace("발송일부터 30일</td>", "발송일부터 7일</td>"),
       approved.replace(/<table>.*<\/table>/, ""), approved.replace(/<p>수집.*?<\/p>/, ""),
@@ -339,8 +367,8 @@ test("promotion applications only submit after explicit activation", async () =>
   }
   for (const content of [
     exampleNotice().replace(/<table>.*<\/table>/, ""),
-    exampleNotice().replace("복구 7일", " "),
-    exampleNotice().replace("복구 7일", "미정"),
+    exampleNotice().replace(exampleRecovery, " "),
+    exampleNotice().replace(exampleRecovery, "미정"),
   ]) {
     assert.equal(applicationScreen("true", testPolicy, content, withApproval(formScript, content)).button.disabled, true);
   }
@@ -742,7 +770,6 @@ test("private Pages views do not persist credentials, render user HTML or enable
   for (const text of [policy.split('id="promotion-notice"')[1].split('<h2')[0], applicationPage.split('id="agreements"')[1].split('name="transfer"')[0]]) {
     const copy = text.replace(/\s+/g, " ");
     assert.match(copy, /접수 후 30일[^.]*LinKHU의 발송 이력[^.]*삭제/);
-    assert.match(copy, /데이터베이스 복구용 사본[^.]*요금제[^.]*최대 30일/);
     assert.match(copy, /Resend[^.]*메일과 로그[^.]*각 발송일부터 30일[^.]*백업은 7일/);
   }
 });
