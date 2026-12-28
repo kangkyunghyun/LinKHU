@@ -2513,3 +2513,125 @@ test("a delayed insert fenced by rotation cannot recover a different application
   assert.equal(originals.size, 2); // The unconfirmed candidate retains its original TTL.
   assert.equal(mail.length, 2);
 });
+
+test("POST conflict after storage and mail acceptance discloses neither a decision nor a receipt", async t => {
+  const f = await fixture(t);
+  const { env, db, originals, remote } = f;
+  const { row, notices, restrict } = restrictionCase(f);
+  const started = Promise.withResolvers(), accepted = Promise.withResolvers();
+  remote.mockImplementationOnce(() => { started.resolve(); return accepted.promise; });
+  let status;
+  const { elements, ids, listeners } = applicationScreen("true", testPolicy, exampleNotice(),
+    withApproval(formScript, exampleNotice()), async () => {
+      const response = await send(application(), env);
+      status = response.status;
+      return response;
+    });
+  elements.start.value = today();
+  const request = listeners.submit({ preventDefault() {} });
+  await started.promise;
+  const { id } = db.prepare("SELECT id FROM applications").get();
+  assert.equal(restrict(row(id), "stopped"), 1);
+  accepted.resolve(Response.json({ id: "accepted" }));
+  await request;
+  assert.equal(status, 409);
+  assert.deepEqual([...originals.keys()], [id]);
+  assert.equal(notices(id)[0].state, "accepted");
+  assert.equal(remote.callCount(), 1);
+  assert.equal(elements.consent.checked || elements.transfer.checked, false);
+  assert.match(ids.result.textContent, /접수 여부.*확인.*다시 동의/);
+  assert.doesNotMatch(ids.result.textContent, /접수되지|미접수|보내지 않았|접수 번호|정지|다시 보내/);
+  assert.ok(!ids.result.textContent.includes(id.slice(0, 12)));
+});
+
+for (const previous of [false, true]) {
+  test("leaving after POST 429 headers retains the limit with prior uncertainty " + previous, async t => {
+    const now = Date.parse("2030-01-01T14:59:59Z");
+    t.mock.method(Date, "now", () => now);
+    const body = Promise.withResolvers(), reading = Promise.withResolvers();
+    t.after(() => body.resolve(""));
+    let posts = 0;
+    const { elements, ids, listeners } = applicationScreen("true", testPolicy, exampleNotice(),
+      withApproval(formScript, exampleNotice()), () => {
+        if (++posts === 1 && previous) throw Error("lost");
+        const reply = new Response(null, { status: 429 });
+        reply.json = reply.text = () => { reading.resolve(); return body.promise; };
+        return reply;
+      });
+    elements.start.value = today();
+    const submit = () => listeners.submit({ preventDefault() {} });
+    if (previous) await submit();
+    const request = submit();
+    await reading.promise;
+    listeners.pagehide();
+    Date.now.mock.mockImplementation(() => now + 1000);
+    listeners.pageshow({ persisted: true });
+    assert.equal(posts, previous ? 2 : 1);
+    assert.equal(elements.start.min, previous ? today(-1) : today());
+    assert.equal(elements.consent.checked || elements.transfer.checked, false);
+    assert.equal(ids.result.textContent.includes("이전 신청"), previous);
+    assert.match(ids.result.textContent, /한도.*접수되지/);
+    assert.doesNotMatch(ids.result.textContent, /보내지 않았|1분|24시간/);
+    elements.title.value = "edit";
+    listeners.input({ target: elements.title });
+    const message = ids.result.textContent;
+    body.resolve('{"limit":"email"}');
+    await request;
+    assert.equal(ids.result.textContent, message);
+  });
+}
+
+test("only checks can report no submission and only valid receipts can confirm one", async () => {
+  for (const status of [409, 429, 503]) {
+    let posts = 0;
+    const { listeners, ids } = applicationScreen("true", testPolicy, exampleNotice(),
+      withApproval(formScript, exampleNotice()), () => posts++, () => new Response(null, { status }));
+    await listeners.submit({ preventDefault() {} });
+    assert.equal(posts, 0);
+    assert.match(ids.result.textContent, /신청서를 보내지 않았/);
+    if (status === 429) assert.match(ids.result.textContent, /한도/);
+  }
+  for (const status of [200, 201, 400, 409, 413, 415, 429, 503]) {
+    const { listeners, ids } = applicationScreen("true", testPolicy, exampleNotice(),
+      withApproval(formScript, exampleNotice()), () => new Response("{", { status }));
+    await listeners.submit({ preventDefault() {} });
+    const message = ids.result.textContent;
+    assert.doesNotMatch(message, /보내지 않았|접수 번호|접수했습니다|이미 접수/);
+    if (status === 429) {
+      assert.match(message, /한도.*접수되지/);
+      assert.doesNotMatch(message, /1분|24시간/);
+    } else if ([400, 413, 415].includes(status)) assert.match(message, /입력한/);
+    else assert.match(message, /접수 여부.*확인/);
+    listeners.pagehide();
+    listeners.pageshow({ persisted: true });
+    assert.equal(ids.result.textContent, message);
+  }
+});
+
+test("a late receipt cannot replace a newer check failure after leaving during JSON parsing", async () => {
+  const reading = Promise.withResolvers(), late = Promise.withResolvers();
+  let posts = 0, checks = 0;
+  const { listeners, elements, ids } = applicationScreen("true", testPolicy, exampleNotice(),
+    withApproval(formScript, exampleNotice()), () => {
+      posts++;
+      return { status: 201, json() { reading.resolve(); return late.promise; } };
+    }, () => ++checks === 1 ? metadata() : new Response(null, { status: 429 }));
+  elements.start.value = today();
+  const submit = () => listeners.submit({ preventDefault() {} });
+  const first = submit();
+  await reading.promise;
+  listeners.pagehide();
+  listeners.pageshow({ persisted: true });
+  const interrupted = ids.result.textContent;
+  elements.consent.checked = elements.transfer.checked = true;
+  await submit();
+  const latest = ids.result.textContent;
+  late.resolve({ id: "a".repeat(64) });
+  await first;
+  assert.match(interrupted, /접수 여부.*확인/);
+  assert.doesNotMatch(interrupted, /보내지 않았|접수 번호/);
+  assert.match(latest, /이전 신청.*확인.*한도.*보내지 않았/);
+  assert.equal(ids.result.textContent, latest);
+  assert.equal(checks, 2);
+  assert.equal(posts, 1);
+});

@@ -69,21 +69,21 @@ fields.image.addEventListener("change", checkImage);
 let generation;
 let pending;
 
-function reconfirm(message = "이번에는 신청서를 보내지 않았어요. ", prior = retryStart) {
+function reconfirm(message = "이번에는 신청서를 보내지 않았어요. 접수 조건을 확인해 주세요.", prior = retryStart) {
   fields.consent.checked = fields.transfer.checked = false;
   generation = undefined;
-  showResult(message + "접수 조건을 확인해 주세요. 안내가 바뀌었다면 새로고침한 뒤 내용을 읽고 두 항목에 다시 동의해 주세요.", prior);
+  showResult(message + " 안내가 바뀌었다면 새로고침한 뒤 내용을 읽고 두 항목에 다시 동의해 주세요.", prior);
 }
 
 function cancelSubmission() {
   if (!pending) return;
-  pending.abort();
+  const { controller, stage, previousStart } = pending;
   pending = undefined;
+  controller.abort();
   section.disabled = false;
   submit.textContent = "홍보 신청 보내기";
-  showResult(retryStart
-    ? "입력 내용을 그대로 두고 두 항목에 다시 동의한 뒤 재시도해 주세요."
-    : "이번에는 신청서를 보내지 않았어요. 입력을 확인한 뒤 다시 시도해 주세요.");
+  if (stage === "checking") showResult("이번에는 신청서를 보내지 않았어요.");
+  if (stage === "sending") showResult("이번 신청의 접수 여부를 확인하지 못했어요. 입력 내용과 파일을 그대로 두고 접수 메일을 확인해 주세요.", Boolean(previousStart));
 }
 
 window.addEventListener("pagehide", () => {
@@ -106,15 +106,16 @@ form.addEventListener("submit", async (event) => {
   if (!accepting || section.hidden || pending) return;
   update();
   if (section.disabled || !form.reportValidity()) return;
-  const request = new AbortController();
+  const controller = new AbortController();
+  const request = { controller, stage: "checking", previousStart: retryStart };
   pending = request;
   const options = {
     cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer", redirect: "error",
-    signal: request.signal,
+    signal: controller.signal,
   };
-  const timer = setTimeout(() => request.abort(), 30000);
+  const timer = setTimeout(() => controller.abort(), 30000);
   const start = fields.start.value;
-  const previousStart = retryStart;
+  const { previousStart } = request;
   const unchanged = Array.from(fields).filter(field => field.name).map(field => {
     const value = field.value;
     const file = field.files?.[0];
@@ -123,14 +124,15 @@ form.addEventListener("submit", async (event) => {
   section.disabled = true;
   submit.textContent = "접수 확인 중…";
   showResult("");
-  let sent = false;
   try {
     const check = await fetch(new URL("/intake", endpoint), options);
+    if (request !== pending) return;
+    if (check.status === 429) return showResult("접수 확인 요청 한도에 도달해 이번에는 신청서를 보내지 않았어요. 1분 뒤 다시 확인해 주세요.");
     if (check.status !== 200 || check.redirected || check.headers.get("Cache-Control") !== "no-store"
       || !/^application\/json(?:;|$)/i.test(check.headers.get("Content-Type"))) throw new Error();
     const info = await check.json();
     if (request !== pending) return;
-    request.signal.throwIfAborted();
+    controller.signal.throwIfAborted();
     if (Object.keys(info).length !== 2 || typeof info.generation !== "string"
       || !/^[a-f0-9]{32}$/.test(info.generation)) throw new Error();
     if (info.policy !== policy || (generation && generation !== info.generation)) return reconfirm();
@@ -146,24 +148,29 @@ form.addEventListener("submit", async (event) => {
     body.set("generation", generation);
     section.disabled = true;
     submit.textContent = "보내는 중…";
-    sent = true;
+    request.stage = "sending";
     // The page can be hidden after storage but before the receipt arrives.
     retryStart = start;
     const response = await fetch(endpoint, { ...options, method: "POST", body });
     if (request !== pending) return;
     if ([400, 409, 413, 415, 429].includes(response.status)) retryStart = previousStart;
     if (response.status === 429) {
-      const limit = await response.json().catch(() => null);
+      // The status already confirms the limit even if reading the details is interrupted.
+      request.stage = "limited";
+      const message = "한도 초과로 이번 신청은 접수되지 않았어요.";
+      showResult(message);
+      const detail = await response.text();
       if (request !== pending) return;
-      showResult(limit?.limit === "email"
-        ? "같은 이메일의 최근 24시간 신청 한도인 3건에 도달했어요. 한도에 포함된 첫 접수에서 24시간이 지난 뒤 다시 시도해 주세요."
-        : "요청 한도에 도달했어요. 1분 뒤 다시 시도해 주세요.");
+      if (!detail) showResult(message + " 1분 뒤 다시 시도해 주세요.");
+      else if (JSON.parse(detail)?.limit === "email") {
+        showResult(message + " 같은 이메일의 한도에 포함된 3건 중 첫 접수에서 24시간이 지난 뒤 다시 시도해 주세요.");
+      }
     } else if (response.status === 409) {
-      reconfirm("이번에는 새로 접수되지 않았어요. ");
+      reconfirm("이번 신청의 접수 여부를 확인할 수 없어요. 접수 메일과 접수 조건을 먼저 확인해 주세요.");
     } else if (response.status === 503) {
       const failure = await response.json().catch(() => null);
       if (request !== pending) return;
-      if (failure?.reconfirm === true) return reconfirm("이번 신청의 접수 여부를 확인하지 못했어요. 입력 내용과 파일은 그대로 두세요. ", Boolean(previousStart));
+      if (failure?.reconfirm === true) return reconfirm("이번 신청의 접수 여부를 확인하지 못했어요. 입력 내용과 파일은 그대로 두고 접수 조건을 확인해 주세요.", Boolean(previousStart));
       throw new Error();
     } else if ([400, 413, 415].includes(response.status)) {
       showResult("입력한 주소, 날짜, 이메일과 이미지 형식 및 크기를 확인해 주세요.");
@@ -184,7 +191,8 @@ form.addEventListener("submit", async (event) => {
     }
   } catch {
     if (request !== pending) return;
-    if (!sent) {
+    if (request.stage === "limited") return;
+    if (request.stage === "checking") {
       showResult("이번에는 접수 가능 여부를 확인할 수 없어 신청서를 보내지 않았어요. 잠시 후 다시 시도해 주세요.");
       return;
     }
