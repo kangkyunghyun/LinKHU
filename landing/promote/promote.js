@@ -74,13 +74,16 @@ function cancelSubmission() {
   pending = undefined;
   section.disabled = false;
   submit.textContent = "홍보 신청 보내기";
-  result.textContent = "입력과 접수 여부를 확인한 뒤 다시 시도해 주세요.";
+  result.textContent = retryStart
+    ? "접수 여부를 확인할 수 없어요. 입력 내용을 그대로 두고 두 항목에 다시 동의한 뒤 재시도해 주세요."
+    : "이번에는 신청서를 보내지 않았어요. 입력을 확인한 뒤 다시 시도해 주세요.";
 }
 
 window.addEventListener("pagehide", () => {
   cancelSubmission();
   fields.consent.checked = fields.transfer.checked = false;
 });
+window.addEventListener("pageshow", update);
 form.addEventListener("input", (event) => {
   cancelSubmission();
   if (event?.target !== fields.consent && event?.target !== fields.transfer) retryStart = undefined;
@@ -100,6 +103,7 @@ form.addEventListener("submit", async (event) => {
   };
   const timer = setTimeout(() => request.abort(), 30000);
   const start = fields.start.value;
+  const previousStart = retryStart;
   const unchanged = Array.from(fields).filter(field => field.name).map(field => {
     const value = field.value;
     const file = field.files?.[0];
@@ -132,13 +136,16 @@ form.addEventListener("submit", async (event) => {
     section.disabled = true;
     submit.textContent = "보내는 중…";
     sent = true;
+    // The page can be hidden after storage but before the receipt arrives.
+    retryStart = start;
     const response = await fetch(endpoint, { ...options, method: "POST", body });
     if (request !== pending) return;
+    if ([400, 409, 413, 415, 429].includes(response.status)) retryStart = previousStart;
     if (response.status === 429) {
       const limit = await response.json().catch(() => null);
       if (request !== pending) return;
       result.textContent = limit?.limit === "email"
-        ? "같은 이메일로는 24시간에 3건까지 신청할 수 있어요. 최근 3건 중 첫 신청에서 24시간이 지난 뒤 다시 시도해 주세요."
+        ? "같은 이메일의 최근 24시간 신청 한도인 3건에 도달했어요. 한도에 포함된 첫 접수에서 24시간이 지난 뒤 다시 시도해 주세요."
         : "요청 한도에 도달했어요. 1분 뒤 다시 시도해 주세요.";
     } else if (response.status === 409) {
       reconfirm();
@@ -161,10 +168,11 @@ form.addEventListener("submit", async (event) => {
   } catch {
     if (request !== pending) return;
     if (!sent) {
-      result.textContent = "접수 가능 여부를 확인할 수 없어 신청서를 보내지 않았어요. 잠시 후 다시 시도해 주세요.";
+      result.textContent = retryStart
+        ? "이번에는 접수 가능 여부를 확인할 수 없어 신청서를 보내지 않았어요. 이전 신청의 접수 여부는 아직 확인되지 않았어요. 입력 내용을 그대로 두고 잠시 후 다시 시도해 주세요."
+        : "접수 가능 여부를 확인할 수 없어 신청서를 보내지 않았어요. 잠시 후 다시 시도해 주세요.";
       return;
     }
-    retryStart = start;
     result.textContent = "접수 여부를 확인할 수 없어요. 입력 내용은 그대로 두고 잠시 후 다시 보내 주세요.";
   } finally {
     clearTimeout(timer);

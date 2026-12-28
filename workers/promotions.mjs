@@ -179,27 +179,37 @@ async function notify(env, row, event, retry = false) {
   }
   const body = mailBody(env, row, event);
   const payloadHash = await digest(encoder.encode(body));
+  // A rejected retry cannot settle a previous request whose response was lost.
+  const previous = retry ? await env.DB.prepare("SELECT state, attempts FROM notifications WHERE application=? AND event=?")
+    .bind(row.id, event).first() : { state: "pending", attempts: 0 };
+  if (!previous) return 409;
+  const rejected = ["sending", "unknown"].includes(previous.state) ? "unknown" : "failed";
   const now = Date.now();
   const claim = await env.DB.prepare(`UPDATE notifications SET state='sending', attempts=attempts+1,
     first_attempt=coalesce(first_attempt, ?), last_attempt=?, payload_hash=?
-    WHERE application=? AND event=? AND ((attempts=0 AND first_attempt IS NULL)
+    WHERE application=? AND event=? AND state=? AND attempts=? AND ((attempts=0 AND first_attempt IS NULL)
       OR (payload_hash=? AND first_attempt>?))
-    AND ((?=0 AND state='pending' AND attempts=0 AND payload_hash IS NULL) OR (?=1 AND (state IN ('failed','unknown')
+    AND ((?=0 AND payload_hash IS NULL) OR (?=1 AND (state IN ('failed','unknown')
       OR (state='sending' AND last_attempt<=?) OR (state='pending' AND created<=?))))
     AND EXISTS (SELECT 1 FROM applications WHERE id=application AND restriction IN ('none','publication') AND expires>? AND policy=?
       AND (event='received' OR event=applications.state)) RETURNING attempts`)
-    .bind(now, now, payloadHash, row.id, event, payloadHash, now - retryWindow, Number(retry), Number(retry),
+    .bind(now, now, payloadHash, row.id, event, previous.state, previous.attempts, payloadHash, now - retryWindow, Number(retry), Number(retry),
       now - lease, now - lease, now, env.PROMOTIONS_POLICY_DATE).first();
   if (!claim) return 409;
-  const permitted = await env.DB.prepare(`SELECT 1 FROM applications a JOIN notifications n ON n.application=a.id
-    WHERE a.id=? AND a.restriction IN ('none','publication') AND a.expires>? AND a.policy=?
-      AND n.event=? AND (n.event='received' OR n.event=a.state) AND n.state='sending' AND n.attempts=?`)
-    .bind(row.id, Date.now(), env.PROMOTIONS_POLICY_DATE, event, claim.attempts).first();
+  let permitted;
+  let refusal = 409;
+  try {
+    permitted = await env.DB.prepare(`SELECT 1 FROM applications a JOIN notifications n ON n.application=a.id
+      WHERE a.id=? AND a.restriction IN ('none','publication') AND a.expires>? AND a.policy=?
+        AND n.event=? AND (n.event='received' OR n.event=a.state) AND n.state='sending' AND n.attempts=?`)
+      .bind(row.id, Date.now(), env.PROMOTIONS_POLICY_DATE, event, claim.attempts).first();
+  } catch {
+    refusal = 503;
+  }
   if (!permitted) {
-    // No new request was made. A prior attempt can still be inconclusive.
-    await env.DB.prepare(`UPDATE notifications SET state=CASE WHEN attempts=1 THEN 'failed' ELSE 'unknown' END
-      WHERE application=? AND event=? AND state='sending' AND attempts=?`).bind(row.id, event, claim.attempts).run();
-    return 409;
+    await env.DB.prepare(`UPDATE notifications SET state=?
+      WHERE application=? AND event=? AND state='sending' AND attempts=?`).bind(rejected, row.id, event, claim.attempts).run();
+    return refusal;
   }
   let state = "unknown";
   let providerId = null;
@@ -222,7 +232,7 @@ async function notify(env, row, event, retry = false) {
     } else if (response.status === 409) {
       conflict = true;
     } else if (response.status < 500 && response.status !== 408) {
-      state = "failed";
+      state = rejected;
     }
   } catch {
     // No response is not evidence of a failed submission. Never log the payload.
@@ -246,13 +256,31 @@ async function discardOriginal(store, id) {
   }
 }
 
+// Match sqlite_schema.sql from promotions.sql, including the abort on a missing singleton.
+const rotation = `CREATE TRIGGER rotate_intake AFTER DELETE ON applications
+WHEN OLD.restriction = 'stopped'
+BEGIN
+  UPDATE intake SET generation = lower(hex(randomblob(16))) WHERE singleton = 1;
+  SELECT CASE WHEN changes() != 1 THEN raise(ABORT, 'missing intake generation') END;
+END`;
+const readyGeneration = `SELECT generation FROM intake WHERE singleton=1
+  AND length(generation)=32 AND generation NOT GLOB '*[^0-9a-f]*'
+  AND EXISTS (SELECT 1 FROM sqlite_schema WHERE type='trigger'
+  AND tbl_name='applications' AND name='rotate_intake' AND sql=?)`;
+const counted = "restriction IN ('none', 'publication')";
+const quotaIndex = `CREATE INDEX applications_quota ON applications(email, received)
+  WHERE ${counted}`;
+const quotaRows = `FROM applications WHERE ${counted} AND email=? AND received>?`;
+
 // Resolve required columns without reading any application or notification data.
 async function intakeGeneration(env) {
-  const row = await env.DB.prepare(`SELECT generation FROM intake WHERE singleton=?
+  const row = await env.DB.prepare(`${readyGeneration}
     AND NOT EXISTS (SELECT policy, restriction FROM applications WHERE 0)
     AND NOT EXISTS (SELECT payload_hash FROM notifications WHERE 0)
+    AND EXISTS (SELECT 1 FROM sqlite_schema WHERE type='index' AND name='applications_quota' AND sql=?)
+    AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE name='applications_recipient')
     AND (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='applications'
-      AND name IN ('receipt','decision','rotate_intake'))=3`).bind(1).first();
+      AND name IN ('receipt','decision'))=2`).bind(rotation, quotaIndex).first();
   if (!/^[a-f0-9]{32}$/.test(row?.generation)) throw Error("Intake unavailable");
   return row.generation;
 }
@@ -303,7 +331,7 @@ async function apply(request, env, ctx) {
   }
 
   // Avoid storing over-quota files. Recheck in the INSERT to serialize races.
-  const quota = await env.DB.prepare(`SELECT count(*) AS total FROM applications WHERE email=? AND received>?`)
+  const quota = await env.DB.prepare(`SELECT count(*) AS total ${quotaRows}`)
     .bind(entry.email, received - day).first();
   const allowed = await env.DB.prepare(`SELECT 1 FROM intake WHERE singleton=1 AND generation=?
     AND NOT EXISTS (SELECT 1 FROM applications WHERE fingerprint=? AND restriction='stopped')`)
@@ -334,7 +362,7 @@ async function apply(request, env, ctx) {
       (id, fingerprint, token, received, expires, title, category, url, description, email,
        start, end, consent, transfer, mime, original_hash, policy)
       SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE
-        (SELECT count(*) FROM applications WHERE email=? AND received>?) < 3
+        (SELECT count(*) ${quotaRows}) < 3
         AND (SELECT generation FROM intake WHERE singleton=1)=?
       ON CONFLICT(fingerprint) DO NOTHING RETURNING id`)
       .bind(id, fingerprint, token, received, expires, entry.title, entry.category, entry.url,
@@ -539,7 +567,13 @@ async function published(request, env, id) {
 
 export default {
   async scheduled(controller, env) {
-    await env.DB.prepare("DELETE FROM applications WHERE expires<=?").bind(Date.now()).run();
+    const now = Date.now();
+    // Separate commits keep ordinary expiry independent of a broken rotation.
+    await env.DB.prepare("DELETE FROM applications WHERE expires<=? AND restriction IN ('none','publication')").bind(now).run();
+    await env.DB.prepare(`DELETE FROM applications WHERE expires<=? AND restriction='stopped' AND EXISTS (${readyGeneration})`)
+      .bind(now, rotation).run();
+    // A missing or altered trigger skips deletion. Surface that fault to Cron.
+    await intakeGeneration(env);
   },
 
   async fetch(request, env, ctx) {
