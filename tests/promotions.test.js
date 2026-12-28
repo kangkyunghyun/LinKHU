@@ -2520,13 +2520,14 @@ test("POST conflict after storage and mail acceptance discloses neither a decisi
   const { row, notices, restrict } = restrictionCase(f);
   const started = Promise.withResolvers(), accepted = Promise.withResolvers();
   remote.mockImplementationOnce(() => { started.resolve(); return accepted.promise; });
-  let status;
+  let status, checks = 0, posts = 0;
   const { elements, ids, listeners } = applicationScreen("true", testPolicy, exampleNotice(),
     withApproval(formScript, exampleNotice()), async () => {
+      posts++;
       const response = await send(application(), env);
       status = response.status;
       return response;
-    });
+    }, () => ++checks === 1 ? metadata() : new Response(null, { status: 429 }));
   elements.start.value = today();
   const request = listeners.submit({ preventDefault() {} });
   await started.promise;
@@ -2542,6 +2543,12 @@ test("POST conflict after storage and mail acceptance discloses neither a decisi
   assert.match(ids.result.textContent, /접수 여부.*확인.*다시 동의/);
   assert.doesNotMatch(ids.result.textContent, /접수되지|미접수|보내지 않았|접수 번호|정지|다시 보내/);
   assert.ok(!ids.result.textContent.includes(id.slice(0, 12)));
+  elements.consent.checked = elements.transfer.checked = true;
+  await listeners.submit({ preventDefault() {} });
+  assert.match(ids.result.textContent, /이전 신청.*확인.*한도.*보내지 않았/);
+  assert.equal(checks, 2);
+  assert.equal(posts, 1);
+  assert.equal(remote.callCount(), 1);
 });
 
 for (const previous of [false, true]) {
@@ -2589,6 +2596,7 @@ test("only checks can report no submission and only valid receipts can confirm o
     await listeners.submit({ preventDefault() {} });
     assert.equal(posts, 0);
     assert.match(ids.result.textContent, /신청서를 보내지 않았/);
+    assert.doesNotMatch(ids.result.textContent, /이전 신청/);
     if (status === 429) assert.match(ids.result.textContent, /한도/);
   }
   for (const status of [200, 201, 400, 409, 413, 415, 429, 503]) {
@@ -2634,4 +2642,86 @@ test("a late receipt cannot replace a newer check failure after leaving during J
   assert.equal(ids.result.textContent, latest);
   assert.equal(checks, 2);
   assert.equal(posts, 1);
+});
+
+test("an initial POST conflict survives checks and edits without granting a past date", async t => {
+  const now = Date.parse("2030-01-01T14:59:59Z");
+  t.mock.method(Date, "now", () => now);
+  for (const field of ["title", "image"]) {
+    Date.now.mock.mockImplementation(() => now);
+    let checks = 0;
+    const statuses = [409, 429, 400, 201];
+    const { elements, listeners, ids } = applicationScreen("true", testPolicy, exampleNotice(),
+      withApproval(formScript, exampleNotice()), () => {
+        const status = statuses.shift();
+        return status === 201 ? Response.json({ id: "c".repeat(64) }, { status }) : new Response(null, { status });
+      }, () => {
+        if (++checks === 2) return new Response(null, { status: 429 });
+        if (checks === 3) throw Error("offline");
+        return metadata(checks >= 5 ? "2".repeat(32) : testGeneration);
+      });
+    const submit = () => listeners.submit({ preventDefault() {} });
+    elements.start.value = today();
+    await submit();
+    await submit();
+    assert.equal(checks, 1);
+    elements.consent.checked = elements.transfer.checked = true;
+    for (let i = 0; i < 2; i++) {
+      await submit();
+      assert.match(ids.result.textContent, /이전 신청.*확인.*보내지 않았/);
+    }
+    await submit();
+    assert.match(ids.result.textContent, /이전 신청.*확인.*한도/);
+    Date.now.mock.mockImplementation(() => now + 1000);
+    listeners.pagehide();
+    listeners.pageshow({ persisted: true });
+    assert.equal(elements.start.min, today());
+    assert.equal(elements.start.value, today(-1));
+    for (const value of ["changed", ""]) {
+      if (field === "image") elements.image.files = value ? [application().get("image")] : [];
+      else elements.title.value = value;
+      listeners.input({ target: elements[field] });
+      assert.match(ids.result.textContent, /이전 신청.*확인.*별도/);
+    }
+    elements.start.value = today();
+    listeners.input({ target: elements.start });
+    elements.consent.checked = elements.transfer.checked = true;
+    await submit();
+    assert.equal(elements.consent.checked || elements.transfer.checked, false);
+    assert.match(ids.result.textContent, /이전 신청.*별도.*다시 동의/);
+    elements.consent.checked = elements.transfer.checked = true;
+    await submit();
+    assert.match(ids.result.textContent, /이전 신청.*별도.*입력한/);
+    await submit();
+    assert.match(ids.result.textContent, /이전 신청.*확인.*이번.*접수 번호 c{12} /);
+    assert.equal(checks, 7);
+    assert.equal(statuses.length, 0);
+  }
+});
+
+test("only a string receipt confirms an unchanged submission after a conflict", async () => {
+  const id = "a".repeat(64);
+  for (const status of [200, 201]) {
+    const invalid = [[id], undefined, null, "", 123, {}, id.slice(1), id + "0", id.toUpperCase()];
+    const receipts = [...invalid, id];
+    let posts = 0;
+    const { elements, listeners, ids } = applicationScreen("true", testPolicy, exampleNotice(),
+      withApproval(formScript, exampleNotice()), () => {
+        if (++posts === 1) return new Response(null, { status: 409 });
+        return Response.json({ id: receipts.shift() }, { status });
+      });
+    const submit = () => listeners.submit({ preventDefault() {} });
+    elements.start.value = today();
+    await submit();
+    elements.consent.checked = elements.transfer.checked = true;
+    for (const value of invalid) {
+      await submit();
+      assert.doesNotMatch(ids.result.textContent, /접수 번호|a{12}|접수했습니다|이미 접수/, String(value));
+      assert.match(ids.result.textContent, /이전 신청.*확인.*이번 신청.*확인/);
+    }
+    await submit();
+    assert.equal(posts, invalid.length + 2);
+    assert.match(ids.result.textContent, /접수 번호 a{12} /);
+    assert.doesNotMatch(ids.result.textContent, /이전 신청/);
+  }
 });

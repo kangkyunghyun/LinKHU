@@ -10,9 +10,10 @@ const error = document.getElementById("image-error");
 const endpoint = "https://linkhu-promotions.nageunelab.workers.dev/applications";
 
 let retryStart;
+let unconfirmed = false;
 let editedAfterSend = false;
 
-function showResult(message, prior = retryStart) {
+function showResult(message, prior = unconfirmed) {
   const warning = prior || editedAfterSend ? "이전 신청의 접수 여부는 아직 확인되지 않았어요. " : "";
   const edit = editedAfterSend && !section.hidden ? "수정한 내용은 별도 신청으로 접수될 수 있어요. " : "";
   result.textContent = warning + edit + message;
@@ -69,7 +70,7 @@ fields.image.addEventListener("change", checkImage);
 let generation;
 let pending;
 
-function reconfirm(message = "이번에는 신청서를 보내지 않았어요. 접수 조건을 확인해 주세요.", prior = retryStart) {
+function reconfirm(message = "이번에는 신청서를 보내지 않았어요. 접수 조건을 확인해 주세요.", prior = unconfirmed) {
   fields.consent.checked = fields.transfer.checked = false;
   generation = undefined;
   showResult(message + " 안내가 바뀌었다면 새로고침한 뒤 내용을 읽고 두 항목에 다시 동의해 주세요.", prior);
@@ -77,13 +78,13 @@ function reconfirm(message = "이번에는 신청서를 보내지 않았어요. 
 
 function cancelSubmission() {
   if (!pending) return;
-  const { controller, stage, previousStart } = pending;
+  const { controller, stage, prior } = pending;
   pending = undefined;
   controller.abort();
   section.disabled = false;
   submit.textContent = "홍보 신청 보내기";
   if (stage === "checking") showResult("이번에는 신청서를 보내지 않았어요.");
-  if (stage === "sending") showResult("이번 신청의 접수 여부를 확인하지 못했어요. 입력 내용과 파일을 그대로 두고 접수 메일을 확인해 주세요.", Boolean(previousStart));
+  if (stage === "sending") showResult("이번 신청의 접수 여부를 확인하지 못했어요. 입력 내용과 파일을 그대로 두고 접수 메일을 확인해 주세요.", prior);
 }
 
 window.addEventListener("pagehide", () => {
@@ -93,8 +94,9 @@ window.addEventListener("pagehide", () => {
 window.addEventListener("pageshow", update);
 form.addEventListener("input", (event) => {
   cancelSubmission();
-  if (retryStart && event?.target !== fields.consent && event?.target !== fields.transfer) {
+  if (unconfirmed && event?.target !== fields.consent && event?.target !== fields.transfer) {
     editedAfterSend = true;
+    unconfirmed = false;
     retryStart = undefined;
     showResult("");
   }
@@ -107,7 +109,8 @@ form.addEventListener("submit", async (event) => {
   update();
   if (section.disabled || !form.reportValidity()) return;
   const controller = new AbortController();
-  const request = { controller, stage: "checking", previousStart: retryStart };
+  const prior = unconfirmed;
+  const request = { controller, stage: "checking", prior };
   pending = request;
   const options = {
     cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer", redirect: "error",
@@ -115,7 +118,7 @@ form.addEventListener("submit", async (event) => {
   };
   const timer = setTimeout(() => controller.abort(), 30000);
   const start = fields.start.value;
-  const { previousStart } = request;
+  const previousStart = retryStart;
   const unchanged = Array.from(fields).filter(field => field.name).map(field => {
     const value = field.value;
     const file = field.files?.[0];
@@ -150,10 +153,15 @@ form.addEventListener("submit", async (event) => {
     submit.textContent = "보내는 중…";
     request.stage = "sending";
     // The page can be hidden after storage but before the receipt arrives.
+    unconfirmed = true;
     retryStart = start;
     const response = await fetch(endpoint, { ...options, method: "POST", body });
     if (request !== pending) return;
-    if ([400, 409, 413, 415, 429].includes(response.status)) retryStart = previousStart;
+    // A conflict may follow storage, but does not grant a new date exception.
+    if ([400, 413, 415, 429].includes(response.status)) {
+      unconfirmed = prior;
+      retryStart = previousStart;
+    }
     if (response.status === 429) {
       // The status already confirms the limit even if reading the details is interrupted.
       request.stage = "limited";
@@ -166,18 +174,20 @@ form.addEventListener("submit", async (event) => {
         showResult(message + " 같은 이메일의 한도에 포함된 3건 중 첫 접수에서 24시간이 지난 뒤 다시 시도해 주세요.");
       }
     } else if (response.status === 409) {
-      reconfirm("이번 신청의 접수 여부를 확인할 수 없어요. 접수 메일과 접수 조건을 먼저 확인해 주세요.");
+      retryStart = previousStart;
+      reconfirm("이번 신청의 접수 여부를 확인할 수 없어요. 접수 메일과 접수 조건을 먼저 확인해 주세요.", prior);
     } else if (response.status === 503) {
       const failure = await response.json().catch(() => null);
       if (request !== pending) return;
-      if (failure?.reconfirm === true) return reconfirm("이번 신청의 접수 여부를 확인하지 못했어요. 입력 내용과 파일은 그대로 두고 접수 조건을 확인해 주세요.", Boolean(previousStart));
+      if (failure?.reconfirm === true) return reconfirm("이번 신청의 접수 여부를 확인하지 못했어요. 입력 내용과 파일은 그대로 두고 접수 조건을 확인해 주세요.", prior);
       throw new Error();
     } else if ([400, 413, 415].includes(response.status)) {
       showResult("입력한 주소, 날짜, 이메일과 이미지 형식 및 크기를 확인해 주세요.");
     } else if (response.status === 200 || response.status === 201) {
       const { id } = await response.json();
       if (request !== pending) return;
-      if (!/^[a-f0-9]{64}$/.test(id)) throw new Error();
+      if (typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id)) throw new Error();
+      unconfirmed = false;
       retryStart = undefined;
       form.reset();
       preview.removeAttribute("src");
@@ -196,7 +206,7 @@ form.addEventListener("submit", async (event) => {
       showResult("이번에는 접수 가능 여부를 확인할 수 없어 신청서를 보내지 않았어요. 잠시 후 다시 시도해 주세요.");
       return;
     }
-    showResult("이번 신청의 접수 여부를 확인하지 못했어요. 입력 내용과 파일을 그대로 두고 잠시 후 다시 보내 주세요.", Boolean(previousStart));
+    showResult("이번 신청의 접수 여부를 확인하지 못했어요. 입력 내용과 파일을 그대로 두고 잠시 후 다시 보내 주세요.", prior);
   } finally {
     clearTimeout(timer);
     if (request === pending) {
