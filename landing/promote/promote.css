@@ -55,6 +55,9 @@ input, textarea, select, button {
 input[type=file] { font-size: 14px; }
 textarea { resize: vertical; }
 .dates { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+#application-notice { overflow-wrap: anywhere; }
+#application-notice table { width: 100%; border-collapse: collapse; font-size: 14px; }
+#application-notice :is(th, td) { text-align: left; vertical-align: top; padding: 6px; border-bottom: 1px solid var(--line); }
 .check { display: flex; gap: 10px; align-items: flex-start; font-size: 15px; }
 .check input { width: 18px; height: 18px; flex-shrink: 0; margin-top: 3px; accent-color: var(--accent-fill); }
 form p { font-size: 14px; }
