@@ -2,7 +2,7 @@
 const origin = "https://linkhu.nageunelab.com";
 const maxFile = 2 * 1024 * 1024;
 const maxBody = maxFile + 32 * 1024;
-const fields = ["title", "category", "url", "description", "start", "end", "email",
+const fields = ["generation", "title", "category", "url", "description", "start", "end", "email",
   "image", "consent", "transfer", "policy"];
 
 const day = 86400000;
@@ -42,7 +42,7 @@ function period(start, end, expires) {
 
 function readFields(data) {
   if ([...data.keys()].length !== fields.length || !fields.every((key) => data.has(key))) return;
-  const { image, ...entry } = Object.fromEntries(data);
+  const { image, generation, ...entry } = Object.fromEntries(data);
   if (!(image instanceof File) || !image.size || image.size > maxFile) return;
   for (const [key, value] of Object.entries(entry)) {
     if (typeof value !== "string" || !value.trim() || /[\x00\u202a-\u202e\u2066-\u2069]/.test(value)
@@ -125,7 +125,7 @@ async function multipart(request) {
 function stateOf(row, env) {
   if (row.state !== "approved" || date() < row.approved_start) return row.state;
   if (date() > row.approved_end) return "ended";
-  return env.PUBLIC_FEED_ENABLED === "true" && currentPolicy(env, row.policy) ? "live" : "approved";
+  return row.restriction === "none" && env.PUBLIC_FEED_ENABLED === "true" && currentPolicy(env, row.policy) ? "live" : "approved";
 }
 
 const labels = {
@@ -155,6 +155,12 @@ function mailEnabled(env) {
     && /^[!-~]+$/.test(env.RESEND_API_KEY) && typeof env.MAIL_FROM === "string" && mailAddress.test(env.MAIL_FROM);
 }
 
+// Read the primary again after delayed work. A missing or unreadable row never grants access.
+function available(env, id) {
+  return env.DB.prepare(`SELECT restriction FROM applications WHERE id=? AND expires>?
+    AND restriction IN ('none','publication')`).bind(id, Date.now()).first();
+}
+
 function mailBody(env, row, event) {
   return JSON.stringify({
     from: env.MAIL_FROM, to: [row.email], subject: `[LinKHU] 홍보 신청 ${labels[event]} 안내`,
@@ -167,23 +173,44 @@ async function notify(env, row, event, retry = false) {
   if (!mailEnabled(env)) {
     // No provider request. Preserve previous attempts and the entire retry window for unsent mail.
     if (!retry) await env.DB.prepare(`UPDATE notifications SET state='failed'
-      WHERE application=? AND event=? AND state='pending'`).bind(row.id, event).run();
+      WHERE application=? AND event=? AND state='pending'
+      AND EXISTS (SELECT 1 FROM applications WHERE id=application AND restriction IN ('none','publication'))`).bind(row.id, event).run();
     return 503;
   }
   const body = mailBody(env, row, event);
   const payloadHash = await digest(encoder.encode(body));
+  // A rejected retry cannot settle a previous request whose response was lost.
+  const previous = retry ? await env.DB.prepare("SELECT state, attempts FROM notifications WHERE application=? AND event=?")
+    .bind(row.id, event).first() : { state: "pending", attempts: 0 };
+  if (!previous) return 409;
+  const rejected = ["sending", "unknown"].includes(previous.state) ? "unknown" : "failed";
   const now = Date.now();
   const claim = await env.DB.prepare(`UPDATE notifications SET state='sending', attempts=attempts+1,
     first_attempt=coalesce(first_attempt, ?), last_attempt=?, payload_hash=?
-    WHERE application=? AND event=? AND ((attempts=0 AND first_attempt IS NULL)
+    WHERE application=? AND event=? AND state=? AND attempts=? AND ((attempts=0 AND first_attempt IS NULL)
       OR (payload_hash=? AND first_attempt>?))
-    AND ((?=0 AND state='pending' AND attempts=0 AND payload_hash IS NULL) OR (?=1 AND (state IN ('failed','unknown')
+    AND ((?=0 AND payload_hash IS NULL) OR (?=1 AND (state IN ('failed','unknown')
       OR (state='sending' AND last_attempt<=?) OR (state='pending' AND created<=?))))
-    AND EXISTS (SELECT 1 FROM applications WHERE id=application AND expires>? AND policy=?
+    AND EXISTS (SELECT 1 FROM applications WHERE id=application AND restriction IN ('none','publication') AND expires>? AND policy=?
       AND (event='received' OR event=applications.state)) RETURNING attempts`)
-    .bind(now, now, payloadHash, row.id, event, payloadHash, now - retryWindow, Number(retry), Number(retry),
+    .bind(now, now, payloadHash, row.id, event, previous.state, previous.attempts, payloadHash, now - retryWindow, Number(retry), Number(retry),
       now - lease, now - lease, now, env.PROMOTIONS_POLICY_DATE).first();
   if (!claim) return 409;
+  let permitted;
+  let refusal = 409;
+  try {
+    permitted = await env.DB.prepare(`SELECT 1 FROM applications a JOIN notifications n ON n.application=a.id
+      WHERE a.id=? AND a.restriction IN ('none','publication') AND a.expires>? AND a.policy=?
+        AND n.event=? AND (n.event='received' OR n.event=a.state) AND n.state='sending' AND n.attempts=?`)
+      .bind(row.id, Date.now(), env.PROMOTIONS_POLICY_DATE, event, claim.attempts).first();
+  } catch {
+    refusal = 503;
+  }
+  if (!permitted) {
+    await env.DB.prepare(`UPDATE notifications SET state=?
+      WHERE application=? AND event=? AND state='sending' AND attempts=?`).bind(rejected, row.id, event, claim.attempts).run();
+    return refusal;
+  }
   let state = "unknown";
   let providerId = null;
   let conflict = false;
@@ -205,7 +232,7 @@ async function notify(env, row, event, retry = false) {
     } else if (response.status === 409) {
       conflict = true;
     } else if (response.status < 500 && response.status !== 408) {
-      state = "failed";
+      state = rejected;
     }
   } catch {
     // No response is not evidence of a failed submission. Never log the payload.
@@ -229,12 +256,45 @@ async function discardOriginal(store, id) {
   }
 }
 
+// Match sqlite_schema.sql from promotions.sql, including the abort on a missing singleton.
+const rotation = `CREATE TRIGGER rotate_intake AFTER DELETE ON applications
+WHEN OLD.restriction = 'stopped'
+BEGIN
+  UPDATE intake SET generation = lower(hex(randomblob(16))) WHERE singleton = 1;
+  SELECT CASE WHEN changes() != 1 THEN raise(ABORT, 'missing intake generation') END;
+END`;
+const readyGeneration = `SELECT generation FROM intake WHERE singleton=1
+  AND typeof(generation)='text' AND length(CAST(generation AS BLOB))=32
+  AND length(generation)=32 AND generation NOT GLOB '*[^0-9a-f]*'
+  AND EXISTS (SELECT 1 FROM sqlite_schema WHERE type='trigger'
+  AND tbl_name='applications' AND name='rotate_intake' AND sql=?)`;
+const counted = "restriction IN ('none', 'publication')";
+const quotaIndex = `CREATE INDEX applications_quota ON applications(email, received)
+  WHERE ${counted}`;
+const quotaRows = `FROM applications WHERE ${counted} AND email=? AND received>?`;
+
+// Resolve required columns without reading any application or notification data.
+async function intakeGeneration(env) {
+  const row = await env.DB.prepare(`${readyGeneration}
+    AND NOT EXISTS (SELECT policy, restriction FROM applications WHERE 0)
+    AND NOT EXISTS (SELECT payload_hash FROM notifications WHERE 0)
+    AND EXISTS (SELECT 1 FROM sqlite_schema WHERE type='index' AND name='applications_quota' AND sql=?)
+    AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE name='applications_recipient')
+    AND (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='applications'
+      AND name IN ('receipt','decision'))=2`).bind(rotation, quotaIndex).first();
+  if (!/^[a-f0-9]{32}$/.test(row?.generation)) throw Error("Intake unavailable");
+  return row.generation;
+}
+
 async function apply(request, env, ctx) {
   const policy = env.PROMOTIONS_POLICY_DATE;
   if (!mailEnabled(env) || typeof env.ADMIN_TOKEN !== "string" || !/^[a-f0-9]{64}$/.test(env.ADMIN_TOKEN)) return reply(503);
+  if (!["get", "put", "delete"].every(method => typeof env.APPLICATIONS?.[method] === "function")) return reply(503);
+  const generation = await intakeGeneration(env);
+  if (request.method === "GET") return reply(200, { policy, generation });
   const form = await multipart(request);
   if (form instanceof Response) return form;
-  if (form.get("policy") !== policy) return reply(409);
+  if (form.get("policy") !== policy || form.get("generation") !== generation) return reply(409);
   const received = Date.now();
   const expires = received + 30 * day;
   let data;
@@ -249,16 +309,18 @@ async function apply(request, env, ctx) {
   if (!validImage(bytes, image.type)) return reply(415);
   const hash = await digest(bytes);
   const fingerprint = await digest(encoder.encode(JSON.stringify([entry, hash])));
-  // Check both schema changes before writing to KV. Never expose the status token on a retry.
-  const existing = () => env.DB.prepare(`SELECT a.id, a.token,
+  // Never expose the status token on a retry.
+  const existing = () => env.DB.prepare(`SELECT a.id, a.token, a.restriction,
     n.state='pending' AND n.attempts=0 AND n.payload_hash IS NULL AS pending
     FROM applications a LEFT JOIN notifications n ON n.application=a.id AND n.event='received'
     WHERE a.fingerprint=? AND a.policy=? AND a.expires>?`)
     .bind(fingerprint, policy, Date.now()).first();
-  async function receipt({ id, token, pending }, status = 200) {
+  async function receipt({ id, token, pending, restriction }, status = 200) {
+    if (restriction === "stopped" || (status === 200 && await intakeGeneration(env) !== generation)) return reply(409);
     if (pending) {
       await notify(env, { id, token, email: entry.email }, "received").catch(() => {});
     }
+    if (!await available(env, id)) return reply(409);
     return reply(status, { id });
   }
   const duplicate = await existing();
@@ -270,11 +332,12 @@ async function apply(request, env, ctx) {
   }
 
   // Avoid storing over-quota files. Recheck in the INSERT to serialize races.
-  const quota = await env.DB.prepare(`SELECT count(*) AS total,
-    (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='applications'
-      AND name IN ('receipt','decision')) AS triggers FROM applications WHERE email=? AND received>?`)
+  const quota = await env.DB.prepare(`SELECT count(*) AS total ${quotaRows}`)
     .bind(entry.email, received - day).first();
-  if (quota.triggers !== 2) return reply(503);
+  const allowed = await env.DB.prepare(`SELECT 1 FROM intake WHERE singleton=1 AND generation=?
+    AND NOT EXISTS (SELECT 1 FROM applications WHERE fingerprint=? AND restriction='stopped')`)
+    .bind(generation, fingerprint).first();
+  if (!allowed) return reply(409);
   if (quota.total >= 3) {
     const winner = await existing();
     return winner ? receipt(winner) : reply(429, { limit: "email" });
@@ -300,11 +363,12 @@ async function apply(request, env, ctx) {
       (id, fingerprint, token, received, expires, title, category, url, description, email,
        start, end, consent, transfer, mime, original_hash, policy)
       SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE
-        (SELECT count(*) FROM applications WHERE email=? AND received>?) < 3
+        (SELECT count(*) ${quotaRows}) < 3
+        AND (SELECT generation FROM intake WHERE singleton=1)=?
       ON CONFLICT(fingerprint) DO NOTHING RETURNING id`)
       .bind(id, fingerprint, token, received, expires, entry.title, entry.category, entry.url,
         entry.description, entry.email, entry.start, entry.end, entry.consent, entry.transfer,
-        image.type, hash, policy, entry.email, received - day).first();
+        image.type, hash, policy, entry.email, received - day, generation).first();
   } catch (error) {
     // SQLite's primary result code 19 and D1's explicit SQLITE_CONSTRAINT
     // indicate a rejection for this INSERT. Unknown errors may still commit.
@@ -322,6 +386,10 @@ async function apply(request, env, ctx) {
     // A timeout can still commit unless another request already won.
     if (winner ? winner.id !== id : failure !== "unknown") await discard();
   }
+  if (await intakeGeneration(env) !== generation) {
+    // A lost write response can hide a commit before the rotation.
+    return failure === "unknown" ? reply(503, { reconfirm: true }) : reply(409);
+  }
   if (winner) return receipt(winner, winner.id === id ? 201 : 200);
   return failure ? reply(503) : reply(429, { limit: "email" });
 }
@@ -331,10 +399,12 @@ async function status(request, env) {
   if (!body.ok) return body;
   const token = await body.text();
   if (!/^[a-f0-9]{64}$/.test(token)) return reply(404);
-  const row = await env.DB.prepare(`SELECT substr(id,1,12) AS receipt, state, policy, approved_start, approved_end, reason
-    FROM applications WHERE token=? AND expires>?`).bind(token, Date.now()).first();
+  const row = await env.DB.prepare(`SELECT id, substr(id,1,12) AS receipt, state, policy, approved_start, approved_end, reason
+    FROM applications WHERE token=? AND expires>? AND restriction IN ('none','publication')`).bind(token, Date.now()).first();
   if (!row) return reply(404);
-  const result = { receipt: row.receipt, state: stateOf(row, env) };
+  const current = await available(env, row.id);
+  if (!current) return reply(404);
+  const result = { receipt: row.receipt, state: stateOf({ ...row, ...current }, env) };
   if (row.state === "approved") Object.assign(result, { start: row.approved_start, end: row.approved_end });
   if (row.state === "rejected") result.reason = row.reason;
   return reply(200, result);
@@ -398,9 +468,11 @@ async function detail(env, row) {
       && (!attempts || payload_hash === await digest(encoder.encode(mailBody(env, row, event))));
     return { event, state, attempts, retry };
   }));
+  const current = await available(env, row.id);
+  if (!current) return reply(404);
   const { token, original_hash, policy, ...visible } = row;
   visible.policyCurrent = currentPolicy(env, policy);
-  return reply(200, { ...visible, state: stateOf(row, env), mail });
+  return reply(200, { ...visible, state: stateOf({ ...row, ...current }, env), mail });
 }
 
 async function admin(request, env, match) {
@@ -411,23 +483,29 @@ async function admin(request, env, match) {
   const db = env.DB;
   if (!id) {
     const { results } = await db.prepare(`SELECT id, received, title, category, state, policy, approved_start, approved_end
-      FROM applications WHERE expires>? ORDER BY received DESC`).bind(Date.now()).all();
-    return reply(200, results.map((row) => {
+      FROM applications WHERE expires>? AND restriction IN ('none','publication') ORDER BY received DESC`).bind(Date.now()).all();
+    const { results: current } = await db.prepare(`SELECT id, restriction FROM applications
+      WHERE expires>? AND restriction IN ('none','publication')`).bind(Date.now()).all();
+    const allowed = new Map(current.map(row => [row.id, row.restriction]));
+    return reply(200, results.filter(row => allowed.has(row.id)).map((row) => {
       const { policy, ...visible } = row;
-      return { ...visible, state: stateOf(row, env) };
+      return { ...visible, state: stateOf({ ...row, restriction: allowed.get(row.id) }, env) };
     }));
   }
   const row = await db.prepare(`SELECT id, received, expires, title, category, url, description, email,
     start, end, approved_start, approved_end, state, reason, mime, original_hash, token, policy
-    FROM applications WHERE id=? AND expires>?`).bind(id, Date.now()).first();
+    FROM applications WHERE id=? AND expires>? AND restriction IN ('none','publication')`).bind(id, Date.now()).first();
   if (!row) return reply(404);
   if (!action) return detail(env, row);
   if (action === "image") {
     const image = await env.APPLICATIONS.get(id, "arrayBuffer");
-    return image ? new Response(image, { headers: { ...headers, "Content-Type": row.mime } }) : reply(404);
+    return image && await available(env, id) ? new Response(image, { headers: { ...headers, "Content-Type": row.mime } }) : reply(404);
   }
   if (action !== "withdraw" && !currentPolicy(env, row.policy)) return reply(409);
-  if (retry) return reply(await notify(env, row, retry, true));
+  if (retry) {
+    const status = await notify(env, row, retry, true);
+    return reply(await available(env, id) ? status : 404);
+  }
 
   const next = { review: "reviewing", approve: "approved", reject: "rejected", withdraw: "withdrawn" }[action];
   const expected = action === "review" ? "received" : action === "withdraw" ? "approved" : "reviewing";
@@ -453,13 +531,13 @@ async function admin(request, env, match) {
     row.reason = reason;
   }
   const changed = await db.prepare(`UPDATE applications SET state=?, approved_start=?, approved_end=?,
-    reason=?, public_id=?, publication=? WHERE id=? AND state=? AND expires>?
+    reason=?, public_id=?, publication=? WHERE id=? AND state=? AND expires>? AND restriction IN ('none','publication')
     AND (state='approved' OR policy=?)
     AND (state!='approved' OR approved_end>=date('now', '+9 hours')) RETURNING id`)
     .bind(next, row.approved_start, row.approved_end, row.reason, publicId, image, id, expected, Date.now(), row.policy).first();
   if (!changed) return reply(409);
   if (next !== "reviewing" && currentPolicy(env, row.policy)) await notify(env, row, next).catch(() => {});
-  return reply(204);
+  return reply(await available(env, id) ? 204 : 404);
 }
 
 async function published(request, env, id) {
@@ -467,16 +545,22 @@ async function published(request, env, id) {
   if (env.PUBLIC_FEED_ENABLED !== "true" || !currentPolicy(env, env.PROMOTIONS_POLICY_DATE)) {
     return reply(id ? 404 : 200, id ? null : [], publicHeaders);
   }
-  const active = "state='approved' AND policy=? AND expires>? AND ? BETWEEN approved_start AND approved_end";
+  const active = "restriction='none' AND state='approved' AND policy=? AND expires>? AND ? BETWEEN approved_start AND approved_end";
   if (!id) {
     const { results } = await env.DB.prepare(`SELECT public_id AS id, public_id || '.png' AS image,
       title, category, url, approved_start AS start, approved_end AS end FROM applications WHERE ${active}`)
       .bind(env.PROMOTIONS_POLICY_DATE, Date.now(), date()).all();
-    return reply(200, results, publicHeaders);
+    const current = await env.DB.prepare(`SELECT public_id FROM applications WHERE ${active}`)
+      .bind(env.PROMOTIONS_POLICY_DATE, Date.now(), date()).all();
+    const visible = new Set(current.results.map(row => row.public_id));
+    return reply(200, results.filter(row => visible.has(row.id)), publicHeaders);
   }
   const row = await env.DB.prepare(`SELECT publication FROM applications WHERE ${active} AND public_id=?`)
     .bind(env.PROMOTIONS_POLICY_DATE, Date.now(), date(), id).first();
   if (!row) return reply(404, null, publicHeaders);
+  const current = await env.DB.prepare(`SELECT 1 FROM applications WHERE ${active} AND public_id=?`)
+    .bind(env.PROMOTIONS_POLICY_DATE, Date.now(), date(), id).first();
+  if (!current) return reply(404, null, publicHeaders);
   const binary = atob(row.publication);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
@@ -487,7 +571,13 @@ async function published(request, env, id) {
 
 export default {
   async scheduled(controller, env) {
-    await env.DB.prepare("DELETE FROM applications WHERE expires<=?").bind(Date.now()).run();
+    const now = Date.now();
+    // Separate commits keep ordinary expiry independent of a broken rotation.
+    await env.DB.prepare("DELETE FROM applications WHERE expires<=? AND restriction IN ('none','publication')").bind(now).run();
+    await env.DB.prepare(`DELETE FROM applications WHERE expires<=? AND restriction='stopped' AND EXISTS (${readyGeneration})`)
+      .bind(now, rotation).run();
+    // A missing or altered trigger skips deletion. Surface that fault to Cron.
+    await intakeGeneration(env);
   },
 
   async fetch(request, env, ctx) {
@@ -498,10 +588,10 @@ export default {
       if (feed) return await published(request, env, feed[1]);
       if (request.headers.get("Origin") !== origin) return new Response(null, { status: 403 });
       const route = pathname.match(/^\/admin(?:\/([a-f0-9]{64})(?:\/(image|review|approve|reject|withdraw|retry\/(received|approved|rejected|withdrawn)))?)?$/);
-      if (!route && !["/applications", "/status"].includes(pathname)) return reply(404);
+      if (!route && !["/applications", "/status", "/intake"].includes(pathname)) return reply(404);
       if (request.method === "OPTIONS") return reply(204);
       if (route) return await admin(request, env, route);
-      if (request.method !== "POST") return reply(405);
+      if (request.method !== (pathname === "/intake" ? "GET" : "POST")) return reply(405);
       const { success } = await env.RATE_LIMITER.limit({
         key: pathname + ":" + (request.headers.get("CF-Connecting-IP") || "unknown"),
       });

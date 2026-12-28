@@ -10,6 +10,14 @@ const error = document.getElementById("image-error");
 const endpoint = "https://linkhu-promotions.nageunelab.workers.dev/applications";
 
 let retryStart;
+let unconfirmed = false;
+let editedAfterSend = false;
+
+function showResult(message, prior = unconfirmed) {
+  const warning = prior || editedAfterSend ? "이전 신청의 접수 여부는 아직 확인되지 않았어요. " : "";
+  const edit = editedAfterSend && !section.hidden ? "수정한 내용은 별도 신청으로 접수될 수 있어요. " : "";
+  result.textContent = warning + edit + message;
+}
 
 function update() {
   preview.alt = fields.title.value.trim() || "선택한 배너";
@@ -59,54 +67,154 @@ async function checkImage() {
 }
 
 fields.image.addEventListener("change", checkImage);
-form.addEventListener("input", () => {
-  retryStart = undefined;
+let generation;
+let pending;
+
+function reconfirm(message = "이번에는 신청서를 보내지 않았어요. 접수 조건을 확인해 주세요.", prior = unconfirmed) {
+  fields.consent.checked = fields.transfer.checked = false;
+  generation = undefined;
+  showResult(message + " 안내가 바뀌었다면 새로고침한 뒤 내용을 읽고 두 항목에 다시 동의해 주세요.", prior);
+}
+
+function cancelSubmission() {
+  if (!pending) return;
+  const { controller, stage, prior } = pending;
+  pending = undefined;
+  controller.abort();
+  section.disabled = false;
+  submit.textContent = "홍보 신청 보내기";
+  if (stage === "checking") showResult("이번에는 신청서를 보내지 않았어요.");
+  if (stage === "sending") showResult("이번 신청의 접수 여부를 확인하지 못했어요. 입력 내용과 파일을 그대로 두고 접수 메일을 확인해 주세요.", prior);
+}
+
+window.addEventListener("pagehide", () => {
+  cancelSubmission();
+  fields.consent.checked = fields.transfer.checked = false;
+});
+window.addEventListener("pageshow", update);
+form.addEventListener("input", (event) => {
+  cancelSubmission();
+  if (unconfirmed && event?.target !== fields.consent && event?.target !== fields.transfer) {
+    editedAfterSend = true;
+    unconfirmed = false;
+    retryStart = undefined;
+    showResult("");
+  }
   update();
 });
+
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (!accepting || section.hidden) return;
+  if (!accepting || section.hidden || pending) return;
   update();
   if (section.disabled || !form.reportValidity()) return;
-  const body = new FormData(form);
+  const controller = new AbortController();
+  const prior = unconfirmed;
+  const request = { controller, stage: "checking", prior };
+  pending = request;
+  const options = {
+    cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer", redirect: "error",
+    signal: controller.signal,
+  };
+  const timer = setTimeout(() => controller.abort(), 30000);
+  const start = fields.start.value;
+  const previousStart = retryStart;
+  const unchanged = Array.from(fields).filter(field => field.name).map(field => {
+    const value = field.value;
+    const file = field.files?.[0];
+    return () => field.value === value && field.files?.[0] === file;
+  });
   section.disabled = true;
-  submit.textContent = "보내는 중…";
-  result.textContent = "";
+  submit.textContent = "접수 확인 중…";
+  showResult("");
   try {
-    const response = await fetch(endpoint, {
-      method: "POST", body, credentials: "omit", referrerPolicy: "no-referrer",
-      redirect: "error", signal: AbortSignal.timeout(30000),
-    });
+    const check = await fetch(new URL("/intake", endpoint), options);
+    if (request !== pending) return;
+    if (check.status === 429) return showResult("접수 확인 요청 한도에 도달해 이번에는 신청서를 보내지 않았어요. 1분 뒤 다시 확인해 주세요.");
+    if (check.status !== 200 || check.redirected || check.headers.get("Cache-Control") !== "no-store"
+      || !/^application\/json(?:;|$)/i.test(check.headers.get("Content-Type"))) throw new Error();
+    const info = await check.json();
+    if (request !== pending) return;
+    controller.signal.throwIfAborted();
+    if (Object.keys(info).length !== 2 || typeof info.generation !== "string"
+      || !/^[a-f0-9]{32}$/.test(info.generation)) throw new Error();
+    if (info.policy !== policy || (generation && generation !== info.generation)) return reconfirm();
+    // Disabled controls are excluded from FormData. Recheck before reading the file.
+    section.disabled = false;
+    if (section.hidden || form.dataset.open !== "true" || fields.policy.value !== policy
+      || document.getElementById("application-notice").innerHTML.trim() !== approvedNotice
+      || !unchanged.every(matches => matches())) return reconfirm();
+    if (!form.reportValidity()) return;
+    generation = info.generation;
+    const body = new FormData(form);
+    if (request !== pending) return;
+    body.set("generation", generation);
+    section.disabled = true;
+    submit.textContent = "보내는 중…";
+    request.stage = "sending";
+    // The page can be hidden after storage but before the receipt arrives.
+    unconfirmed = true;
+    retryStart = start;
+    const response = await fetch(endpoint, { ...options, method: "POST", body });
+    if (request !== pending) return;
+    // A conflict may follow storage, but does not grant a new date exception.
+    if ([400, 413, 415, 429].includes(response.status)) {
+      unconfirmed = prior;
+      retryStart = previousStart;
+    }
     if (response.status === 429) {
-      const limit = await response.json().catch(() => null);
-      result.textContent = limit?.limit === "email"
-        ? "같은 이메일로는 24시간에 3건까지 신청할 수 있어요. 최근 3건 중 첫 신청에서 24시간이 지난 뒤 다시 시도해 주세요."
-        : "요청 한도에 도달했어요. 1분 뒤 다시 시도해 주세요.";
+      // The status already confirms the limit even if reading the details is interrupted.
+      request.stage = "limited";
+      const message = "한도 초과로 이번 신청은 접수되지 않았어요.";
+      showResult(message);
+      const detail = await response.text();
+      if (request !== pending) return;
+      if (!detail) showResult(message + " 1분 뒤 다시 시도해 주세요.");
+      else if (JSON.parse(detail)?.limit === "email") {
+        showResult(message + " 같은 이메일의 한도에 포함된 3건 중 첫 접수에서 24시간이 지난 뒤 다시 시도해 주세요.");
+      }
     } else if (response.status === 409) {
-      result.textContent = "개인정보 처리방침이 바뀌었어요. 페이지를 새로고침하고 변경된 내용을 확인한 뒤 다시 신청해 주세요.";
+      retryStart = previousStart;
+      reconfirm("이번 신청의 접수 여부를 확인할 수 없어요. 접수 메일과 접수 조건을 먼저 확인해 주세요.", prior);
+    } else if (response.status === 503) {
+      const failure = await response.json().catch(() => null);
+      if (request !== pending) return;
+      if (failure?.reconfirm === true) return reconfirm("이번 신청의 접수 여부를 확인하지 못했어요. 입력 내용과 파일은 그대로 두고 접수 조건을 확인해 주세요.", prior);
+      throw new Error();
     } else if ([400, 413, 415].includes(response.status)) {
-      result.textContent = "입력한 주소, 날짜, 이메일과 이미지 형식 및 크기를 확인해 주세요.";
-    } else if (response.ok) {
+      showResult("입력한 주소, 날짜, 이메일과 이미지 형식 및 크기를 확인해 주세요.");
+    } else if (response.status === 200 || response.status === 201) {
       const { id } = await response.json();
-      if (!/^[a-f0-9]{64}$/.test(id)) throw new Error();
+      if (request !== pending) return;
+      if (typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id)) throw new Error();
+      unconfirmed = false;
       retryStart = undefined;
       form.reset();
       preview.removeAttribute("src");
       preview.alt = "";
       document.getElementById("instructions").hidden = true;
       section.hidden = true;
-      result.textContent = "신청을 접수했습니다. 접수 번호 " + id.slice(0, 12) + " (보관해 주세요). 접수 메일의 전용 링크에서 상태를 확인할 수 있어요. 검토 결과는 이메일로 안내해요. 스팸함에도 메일이 없으면 다시 신청하지 말고 privacy@nageunelab.com으로 접수 번호를 적어 문의해 주세요. 공개 이슈에 접수 번호를 올리지 마세요. 전용 링크는 누구와도 공유하지 마세요.";
+      const confirmation = response.status === 200 ? "이번에 보낸 내용은 이미 접수됐습니다." : "이번 신청을 접수했습니다.";
+      showResult(confirmation + " 접수 번호 " + id.slice(0, 12) + " (보관해 주세요). 접수 메일의 전용 링크에서 상태를 확인할 수 있어요. 검토 결과는 이메일로 안내해요. 스팸함에도 메일이 없으면 다시 신청하지 말고 privacy@nageunelab.com으로 접수 번호를 적어 문의해 주세요. 공개 이슈에 접수 번호를 올리지 마세요. 전용 링크는 누구와도 공유하지 마세요.");
     } else {
       throw new Error();
     }
   } catch {
-    // Keep an unchanged retry valid if midnight in Korea passed during the request.
-    retryStart = fields.start.value;
-    result.textContent = "접수 여부를 확인할 수 없어요. 입력 내용은 그대로 두고 잠시 후 다시 보내 주세요.";
+    if (request !== pending) return;
+    if (request.stage === "limited") return;
+    if (request.stage === "checking") {
+      showResult("이번에는 접수 가능 여부를 확인할 수 없어 신청서를 보내지 않았어요. 잠시 후 다시 시도해 주세요.");
+      return;
+    }
+    showResult("이번 신청의 접수 여부를 확인하지 못했어요. 입력 내용과 파일을 그대로 두고 잠시 후 다시 보내 주세요.", prior);
   } finally {
-    submit.textContent = "홍보 신청 보내기";
-    section.disabled = section.hidden;
-    result.focus();
+    clearTimeout(timer);
+    if (request === pending) {
+      pending = undefined;
+      submit.textContent = "홍보 신청 보내기";
+      section.disabled = section.hidden;
+      result.focus();
+    }
   }
 });
 
