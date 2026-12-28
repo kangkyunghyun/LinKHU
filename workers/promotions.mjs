@@ -264,6 +264,7 @@ BEGIN
   SELECT CASE WHEN changes() != 1 THEN raise(ABORT, 'missing intake generation') END;
 END`;
 const readyGeneration = `SELECT generation FROM intake WHERE singleton=1
+  AND typeof(generation)='text' AND length(CAST(generation AS BLOB))=32
   AND length(generation)=32 AND generation NOT GLOB '*[^0-9a-f]*'
   AND EXISTS (SELECT 1 FROM sqlite_schema WHERE type='trigger'
   AND tbl_name='applications' AND name='rotate_intake' AND sql=?)`;
@@ -385,7 +386,10 @@ async function apply(request, env, ctx) {
     // A timeout can still commit unless another request already won.
     if (winner ? winner.id !== id : failure !== "unknown") await discard();
   }
-  if (await intakeGeneration(env) !== generation) return reply(409);
+  if (await intakeGeneration(env) !== generation) {
+    // A lost write response can hide a commit before the rotation.
+    return failure === "unknown" ? reply(503, { reconfirm: true }) : reply(409);
+  }
   if (winner) return receipt(winner, winner.id === id ? 201 : 200);
   return failure ? reply(503) : reply(429, { limit: "email" });
 }

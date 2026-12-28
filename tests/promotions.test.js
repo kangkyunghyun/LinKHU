@@ -1632,7 +1632,8 @@ function restrictionCase({ db, originals }) {
     const sql = fs.readFileSync(path.join(__dirname, "../workers/promotions.sql"), "utf8");
     const rotation = sql.slice(sql.indexOf("CREATE TRIGGER rotate_intake")).trim().slice(0, -1);
     return db.prepare(`DELETE FROM applications WHERE id=? AND received=? AND restriction='stopped'
-      AND EXISTS (SELECT 1 FROM intake WHERE singleton=1 AND length(generation)=32 AND generation NOT GLOB '*[^0-9a-f]*')
+      AND EXISTS (SELECT 1 FROM intake WHERE singleton=1 AND typeof(generation)='text'
+        AND length(CAST(generation AS BLOB))=32 AND length(generation)=32 AND generation NOT GLOB '*[^0-9a-f]*')
       AND EXISTS (SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='rotate_intake' AND sql=?)
       AND NOT EXISTS (SELECT 1 FROM notifications WHERE application=applications.id AND state IN ('sending','unknown'))`)
       .run(id, received, rotation).changes;
@@ -1658,6 +1659,9 @@ test("intake migration of the empty prior schema matches a fresh installation", 
       assert.equal(db.prepare("SELECT count(*) n FROM applications").get().n, 0);
       assert.equal(db.prepare("SELECT count(*) n FROM notifications").get().n, 0);
       assert.equal(db.prepare("SELECT count(*) n FROM intake").get().n, 1);
+      for (const value of [Buffer.from(testGeneration), testGeneration + "\0x", "A".repeat(32), "0".repeat(31)]) {
+        assert.throws(() => db.prepare("UPDATE intake SET generation=?").run(value), /CHECK constraint/);
+      }
       const indexes = db.prepare("PRAGMA index_list(applications)").all();
       assert.equal(indexes.find(index => index.name === "applications_quota")?.partial, 1);
       assert.ok(!indexes.some(index => index.name === "applications_recipient"));
@@ -2133,7 +2137,7 @@ test("pagehide after a committed POST preserves one receipt across KST midnight 
   assert.equal(elements.start.min, today(-1));
   await submit();
   assert.equal(receipts.length, 1);
-  assert.match(ids.result.textContent, /이번.*보내지 않았.*이전.*확인/);
+  assert.match(ids.result.textContent, /이전.*확인.*이번.*보내지 않았/);
   late.resolve();
   await first;
   assert.equal(elements.start.min, today(-1));
@@ -2244,7 +2248,7 @@ test("unknown receipt remains unresolved after a retry rejection or permission r
   assert.equal(erase(row(id)), 0);
 });
 
-for (const fault of ["missing generation", "invalid generation", "missing trigger", "inert trigger"]) {
+for (const fault of ["missing generation", "invalid generation", "blob generation", "nul generation", "missing trigger", "inert trigger"]) {
   test("expiry isolates ordinary rows from " + fault, async t => {
     const f = await fixture(t);
     const { env, db, call, worker } = f;
@@ -2258,8 +2262,13 @@ for (const fault of ["missing generation", "invalid generation", "missing trigge
     t.mock.method(Date, "now", () => deadline);
     db.exec("SAVEPOINT valid");
     if (fault === "missing generation") db.exec("DELETE FROM intake");
-    else if (fault === "invalid generation") db.exec("PRAGMA ignore_check_constraints=ON; UPDATE intake SET generation='bad'; PRAGMA ignore_check_constraints=OFF");
-    else db.exec("DROP TRIGGER rotate_intake");
+    else if (fault.endsWith("generation")) {
+      const value = fault === "blob generation" ? Buffer.from(testGeneration)
+        : fault === "nul generation" ? testGeneration + "\0x" : "bad";
+      db.exec("PRAGMA ignore_check_constraints=ON");
+      db.prepare("UPDATE intake SET generation=?").run(value);
+      db.exec("PRAGMA ignore_check_constraints=OFF");
+    } else db.exec("DROP TRIGGER rotate_intake");
     if (fault === "inert trigger") db.exec("CREATE TRIGGER rotate_intake AFTER DELETE ON applications BEGIN SELECT 1; END");
     f.originals.delete(a);
     assert.equal(erase(row(a)), 0);
@@ -2355,4 +2364,152 @@ test("lost acceptance write survives a rejected retry and a superseded claim", a
   assert.equal((await retry()).status, 409);
   assert.equal(remote.callCount(), 2);
   assert.equal(notices(id)[0].state, "unknown");
+});
+
+test("lost insert response during another application's expiry needs consent and recovers one receipt", async t => {
+  const f = await fixture(t);
+  const { env, worker, db, originals, mail } = f;
+  const { row, notices, restrict, generation } = restrictionCase(f);
+  const midnight = Date.parse("2030-01-01T15:00:00Z");
+  let clock = midnight - 30 * day;
+  t.mock.method(Date, "now", () => clock);
+  const other = await (await send(application({ title: "other" }), env)).json();
+  restrict(row(other.id), "stopped");
+  clock = midnight - 1000;
+  const prepare = env.DB.prepare;
+  let stored;
+  env.DB.prepare = sql => {
+    if (!sql.includes("INSERT INTO applications")) return prepare(sql);
+    return { bind: (...args) => ({ first: async () => {
+      env.DB.prepare = prepare;
+      stored = await prepare(sql).bind(...args).first();
+      clock = midnight;
+      await worker.scheduled({}, env);
+      originals.delete(other.id); // simulate the unrelated KV expiration
+      throw Error("response lost");
+    } }) };
+  };
+  const attempts = [];
+  let checks = 0;
+  const { elements, listeners, ids } = applicationScreen("true", testPolicy, exampleNotice(),
+    withApproval(formScript, exampleNotice()), async (_, options) => {
+      const response = await send(application({ start: elements.start.value, end: elements.end.value,
+        generation: options.body.get("generation"), image: elements.image.files[0] }), env);
+      attempts.push([response.status, await response.clone().text()]);
+      return response;
+    }, () => [2, 3].includes(++checks) ? new Response(null, { status: 503 }) : metadata(generation()));
+  elements.start.value = elements.end.value = today();
+  const file = application().get("image");
+  elements.image.files = [file];
+  const submit = () => listeners.submit({ preventDefault() {} });
+  await submit();
+  assert.equal(row(other.id), undefined);
+  assert.notEqual(generation(), testGeneration);
+  assert.equal(notices(stored.id)[0].state, "pending");
+  assert.deepEqual(attempts, [[503, '{"reconfirm":true}']]);
+  assert.match(ids.result.textContent, /^이번 신청.*확인.*다시 동의/);
+  assert.equal(elements.consent.checked || elements.transfer.checked, false);
+  await submit();
+  assert.equal(checks, 1);
+  for (const field of [elements.consent, elements.transfer]) {
+    field.checked = true;
+    listeners.input({ target: field });
+  }
+  for (let i = 0; i < 2; i++) {
+    await submit();
+    assert.equal(elements.start.min, today(-1));
+    assert.equal(elements.image.files[0], file);
+    assert.match(ids.result.textContent, /이전.*확인.*이번.*보내지 않았/);
+    assert.equal(attempts.length, 1);
+  }
+  assert.equal(mail.length, 1);
+  await submit();
+  assert.deepEqual(attempts[1], [200, JSON.stringify({ id: stored.id })]);
+  assert.equal(attempts.length, 2);
+  assert.equal(checks, 4);
+  assert.match(ids.result.textContent, /이미 접수/);
+  assert.doesNotMatch(ids.result.textContent, /이전 신청/);
+  assert.deepEqual([...originals.keys()], [stored.id]);
+  assert.equal(db.prepare("SELECT count(*) n FROM applications").get().n, 1);
+  assert.equal(notices(stored.id)[0].attempts, 1);
+  assert.equal(mail.length, 2); // one per application, including the expired one
+  assert.equal((await send(application({ start: today(-1), generation: generation(), title: "new" }), env)).status, 400);
+});
+
+test("editing after an uncertain submission preserves the warning through checks and a separate receipt", async () => {
+  for (const field of ["title", "image"]) {
+    const statuses = [503, 409, 429, 201];
+    let checks = 0;
+    const { elements, listeners, ids } = applicationScreen("true", testPolicy, exampleNotice(),
+      withApproval(formScript, exampleNotice()), () => {
+        const status = statuses.shift();
+        return status === 201 ? Response.json({ id: "b".repeat(64) }, { status }) : new Response(null, { status });
+      }, () => {
+        checks++;
+        if (checks === 2) throw Error("offline");
+        return metadata(checks >= 3 ? "2".repeat(32) : testGeneration);
+      });
+    const submit = () => listeners.submit({ preventDefault() {} });
+    elements.start.value = today();
+    await submit();
+    for (const value of ["changed", ""]) {
+      if (field === "image") elements.image.files = value ? [application().get("image")] : [];
+      else elements.title.value = value;
+      listeners.input({ target: elements[field] });
+      assert.match(ids.result.textContent, /이전 신청.*확인.*별도/);
+    }
+    await submit();
+    assert.match(ids.result.textContent, /이전 신청.*확인.*이번.*보내지 않았/);
+    for (const count of [3, 4]) {
+      await submit();
+      assert.equal(elements.consent.checked || elements.transfer.checked, false);
+      assert.match(ids.result.textContent, /이전 신청.*확인.*다시 동의/);
+      await submit();
+      assert.equal(checks, count);
+      elements.consent.checked = elements.transfer.checked = true;
+    }
+    await submit();
+    assert.match(ids.result.textContent, /이전 신청.*확인.*1분/);
+    await submit();
+    assert.match(ids.result.textContent, /이전 신청.*확인.*이번.*접수 번호 b{12}/);
+    assert.equal(checks, 6);
+    assert.equal(statuses.length, 0);
+  }
+});
+
+test("a delayed insert fenced by rotation cannot recover a different application or admit a past date", async t => {
+  const f = await fixture(t);
+  const { env, db, mail, originals, worker } = f;
+  const { row, restrict, generation } = restrictionCase(f);
+  const midnight = Date.parse("2030-01-01T15:00:00Z");
+  let clock = midnight - 30 * day;
+  t.mock.method(Date, "now", () => clock);
+  const { id } = await (await send(application({ title: "old" }), env)).json();
+  restrict(row(id), "stopped");
+  clock = midnight - 1000;
+  const other = await (await send(application({ title: "other" }), env)).json();
+  const fields = { start: today(), end: today() };
+  const prepare = env.DB.prepare;
+  let commit;
+  env.DB.prepare = sql => {
+    if (!sql.includes("INSERT INTO applications")) return prepare(sql);
+    return { bind: (...args) => ({ first: async () => {
+      env.DB.prepare = prepare;
+      commit = () => prepare(sql).bind(...args).first();
+      clock = midnight;
+      await worker.scheduled({}, env);
+      originals.delete(id);
+      throw Error("timeout");
+    } }) };
+  };
+  const lost = await send(application(fields), env);
+  assert.equal(lost.status, 503);
+  assert.deepEqual(await lost.json(), { reconfirm: true });
+  assert.equal(await commit(), undefined);
+  assert.equal((await send(application(fields), env)).status, 409);
+  assert.equal((await send(application({ ...fields, generation: generation() }), env)).status, 400);
+  assert.equal(db.prepare("SELECT count(*) n FROM applications").get().n, 1);
+  assert.ok(row(other.id) && originals.has(other.id));
+  assert.equal(originals.size, 2); // The unconfirmed candidate retains its original TTL.
+  assert.equal(mail.length, 2);
 });

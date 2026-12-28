@@ -63,7 +63,8 @@ DROP INDEX applications_recipient;
 
 CREATE TABLE intake (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-  generation TEXT NOT NULL CHECK (length(generation) = 32 AND generation NOT GLOB '*[^0-9a-f]*')
+  generation TEXT NOT NULL CHECK (typeof(generation) = 'text' AND length(CAST(generation AS BLOB)) = 32
+    AND length(generation) = 32 AND generation NOT GLOB '*[^0-9a-f]*')
 );
 INSERT INTO intake VALUES (1, lower(hex(randomblob(16))));
 
