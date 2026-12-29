@@ -423,20 +423,29 @@ async function publication(file, originalHash) {
   const view = new DataView(bytes.buffer);
   if (!validImage(bytes, file.type) || ![1088, 1092].includes(view.getUint32(16))
     || bytes[24] !== 8 || ![2, 6].includes(bytes[25]) || bytes[26] || bytes[27] || bytes[28]) return;
-  const parts = [bytes.subarray(0, 33)];
-  const compressed = [];
+  // Both streams fit in the input size, even with many small IDAT chunks.
+  const retained = new Uint8Array(bytes.length);
+  retained.set(bytes.subarray(0, 33));
+  const compressed = new Uint8Array(bytes.length);
+  let kept = 33;
+  let packed = 0;
   for (let pos = 33; pos < bytes.length;) {
     const length = view.getUint32(pos);
     const kind = view.getUint32(pos + 4);
-    if (kind === 0x49444154) compressed.push(bytes.subarray(pos + 8, pos + 8 + length));
-    else if (kind !== 0x49454e44 && !(kind & 0x20000000)) return;
-    if (!(kind & 0x20000000)) parts.push(bytes.subarray(pos, pos + length + 12));
+    if (kind === 0x49444154) {
+      compressed.set(bytes.subarray(pos + 8, pos + 8 + length), packed);
+      packed += length;
+    } else if (kind !== 0x49454e44 && !(kind & 0x20000000)) return;
+    if (!(kind & 0x20000000)) {
+      retained.set(bytes.subarray(pos, pos + length + 12), kept);
+      kept += length + 12;
+    }
     pos += length + 12;
   }
   const stride = view.getUint32(16) * (bytes[25] === 6 ? 4 : 3) + 1;
   const size = stride * view.getUint32(20);
   let used = 0;
-  const raw = new Blob(compressed).stream().pipeThrough(new DecompressionStream("deflate"));
+  const raw = new Blob([compressed.subarray(0, packed)]).stream().pipeThrough(new DecompressionStream("deflate"));
   for await (const chunk of raw) {
     if (used + chunk.length > size) return;
     for (let i = (stride - used % stride) % stride; i < chunk.length; i += stride) {
@@ -445,8 +454,9 @@ async function publication(file, originalHash) {
     used += chunk.length;
   }
   if (used !== size) return;
-  const clean = new Uint8Array(await new Blob(parts).arrayBuffer());
+  const clean = retained.subarray(0, kept);
   if (await digest(clean) === originalHash || await digest(bytes) === originalHash) return;
+  if (typeof clean.toBase64 === "function") return clean.toBase64();
   let binary = "";
   for (let i = 0; i < clean.length; i += 8192) binary += String.fromCharCode(...clean.subarray(i, i + 8192));
   return btoa(binary);
