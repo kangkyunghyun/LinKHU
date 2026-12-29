@@ -506,25 +506,27 @@ async function fixture(t, nullablePolicy = false) {
   return { worker, db, originals, env, mail, remote: remote.mock, call };
 }
 
+function pngChunk(name, payload) {
+  const { crc32 } = require("node:zlib");
+  const bytes = Buffer.alloc(12 + payload.length);
+  bytes.writeUInt32BE(payload.length);
+  bytes.write(name, 4);
+  payload.copy(bytes, 8);
+  bytes.writeUInt32BE(crc32(bytes.subarray(4, -4)), bytes.length - 4);
+  return bytes;
+}
+
 function approval(start = today(), end = today(29), image) {
-  const { deflateSync, crc32 } = require("node:zlib");
-  function chunk(name, payload) {
-    const bytes = Buffer.alloc(12 + payload.length);
-    bytes.writeUInt32BE(payload.length);
-    bytes.write(name, 4);
-    payload.copy(bytes, 8);
-    bytes.writeUInt32BE(crc32(bytes.subarray(4, -4)), bytes.length - 4);
-    return bytes;
-  }
+  const { deflateSync } = require("node:zlib");
   const data = new FormData();
   data.set("start", start);
   data.set("end", end);
   data.set("image", new Blob(image ? [image] : [
     Buffer.from("89504e470d0a1a0a", "hex"),
-    chunk("IHDR", Buffer.from("00000440000001100806000000", "hex")),
-    chunk("tEXt", Buffer.from("private metadata")),
-    chunk("IDAT", deflateSync(Buffer.alloc((1088 * 4 + 1) * 272))),
-    chunk("IEND", Buffer.alloc(0)),
+    pngChunk("IHDR", Buffer.from("00000440000001100806000000", "hex")),
+    pngChunk("tEXt", Buffer.from("private metadata")),
+    pngChunk("IDAT", deflateSync(Buffer.alloc((1088 * 4 + 1) * 272))),
+    pngChunk("IEND", Buffer.alloc(0)),
   ], { type: "image/png" }));
   return data;
 }
@@ -651,6 +653,47 @@ test("failed decision and lost receipt response survive retry races with stable 
   assert.equal((await call(path + "/retry/rejected", "")).status, 409);
   assert.equal((await detail()).mail.find((m) => m.event === "rejected").retry, false);
   assert.equal(remote.calls.length, 4);
+});
+
+test("approval validates split PNG data before publishing the exact retained chunks", async t => {
+  const { deflateSync } = require("node:zlib");
+  const { env, db, mail, call } = await fixture(t);
+  const { id } = await (await send(application(), env)).json();
+  const path = "admin/" + id;
+  assert.equal((await call(path + "/review", "")).status, 204);
+  const approve = bytes => call(path + "/approve", approval(today(), today(), bytes));
+  const header = Buffer.concat([
+    Buffer.from("89504e470d0a1a0a", "hex"),
+    pngChunk("IHDR", Buffer.from("00000444000001110806000000", "hex")),
+  ]);
+  const end = pngChunk("IEND", Buffer.alloc(0));
+  const stride = 1092 * 4 + 1;
+  const rows = Buffer.alloc(stride * 273);
+  const compressed = deflateSync(rows, { level: 0 });
+  // An empty stored block after the zlib header exercises Base64 padding.
+  const first = pngChunk("IDAT", Buffer.concat([compressed.subarray(0, 2), Buffer.from([0, 0, 0, 255, 255])]));
+  const rest = pngChunk("IDAT", compressed.subarray(2));
+  const badFilter = Buffer.from(rows);
+  badFilter[272 * stride] = 5;
+  const before = db.prepare("SELECT * FROM applications").get();
+  const notices = db.prepare("SELECT * FROM notifications").all();
+  for (const chunks of [
+    [rest, first], [first], [pngChunk("IDAT", deflateSync(badFilter))],
+    [pngChunk("IDAT", deflateSync(rows.subarray(1)))],
+    [pngChunk("IDAT", deflateSync(Buffer.alloc(rows.length + 1)))],
+    [pngChunk("tEXt", Buffer.alloc(210000)), first, rest],
+  ]) {
+    assert.equal((await approve(Buffer.concat([header, ...chunks, end]))).status, 415);
+    assert.deepEqual(db.prepare("SELECT * FROM applications").get(), before);
+    assert.deepEqual(db.prepare("SELECT * FROM notifications").all(), notices);
+    assert.equal(mail.length, 1);
+  }
+  const metadata = pngChunk("tEXt", Buffer.from("comment\0private"));
+  const expected = Buffer.concat([header, first, rest, end]);
+  assert.equal((await approve(Buffer.concat([header, metadata, first, rest, end]))).status, 204);
+  const { publication } = db.prepare("SELECT publication FROM applications").get();
+  assert.ok(publication === expected.toString("base64"));
+  assert.equal(mail.length, 2);
 });
 
 test("approval serves a public projection to the real popup, withdrawal removes list and image", async (t) => {
