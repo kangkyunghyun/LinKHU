@@ -300,7 +300,12 @@ function applicationScreen(open, effective, content, source, fetch, check = () =
   const review = require("node:vm").runInNewContext(source + "\n({ approvedNotice, noticeReady, consents })", {
     document: { querySelector: () => form, getElementById: (id) => ids[id] ??= { focus() {} } },
     window: { addEventListener: (key, fn) => { listeners[key] = fn; } },
-    FormData: class extends FormData { constructor() { super(); } }, URL, AbortController, Date, setTimeout, clearTimeout,
+    FormData: class extends FormData {
+      constructor() {
+        super();
+        this.set("image", elements.image.files?.[0] ?? new Blob());
+      }
+    }, URL, AbortController, Date, setTimeout, clearTimeout,
     fetch: (url, options) => options.method === "POST" ? fetch(url, options) : check(url, options),
   });
   assert.equal(parts.fieldset.disabled, false);
@@ -628,6 +633,7 @@ test("failed decision and lost receipt response survive retry races with stable 
   const attempts = remote.calls.map(({ arguments: [, opts] }) => [opts.headers["Idempotency-Key"], opts.body]);
   assert.equal(attempts.length, 2);
   assert.deepEqual(attempts[0], attempts[1]);
+  assert.match(JSON.parse(attempts[0][1]).text, /접수일부터 최대 30일.*더 일찍/);
   assert.equal((await detail()).mail[0].state, "accepted");
   await call(path + "/review", "");
   remote.mockImplementationOnce(() => new Response(null, { status: 422 }));
@@ -1866,6 +1872,35 @@ test("a late original or stale publication read is not returned after a stop", a
   assert.equal((await call(path + "/image")).status, 404);
 });
 
+test("a stopped duplicate reveals only the restriction even after a lost insert response", async t => {
+  const f = await fixture(t);
+  const { env, originals, mail } = f;
+  const { row, restrict } = restrictionCase(f);
+  const prepare = env.DB.prepare;
+  const matches = [];
+  env.DB.prepare = sql => {
+    if (!sql.includes("INSERT INTO applications") && !sql.includes("a.fingerprint")) return prepare(sql);
+    return { bind: (...args) => ({ first: async () => {
+      const result = await prepare(sql).bind(...args).first();
+      if (sql.includes("INSERT INTO applications")) {
+        assert.equal(restrict(row(result.id), "stopped"), 1);
+        throw Error("lost response");
+      }
+      if (result) matches.push({ ...result });
+      return result;
+    } }) };
+  };
+  for (let i = 0; i < 2; i++) {
+    const response = await send(application(), env);
+    assert.equal(response.status, 409);
+    assert.equal(await response.text(), "");
+  }
+  assert.equal(originals.size, 1);
+  assert.equal(row([...originals.keys()][0]).restriction, "stopped");
+  assert.equal(mail.length, 0);
+  assert.deepEqual(matches, Array(2).fill({ restriction: "stopped", id: null, token: null, pending: null }));
+});
+
 test("a stopped pending receipt never sends but an unrelated pending receipt recovers", async t => {
   const f = await fixture(t);
   const { mail, env, originals } = f;
@@ -1882,6 +1917,29 @@ test("a stopped pending receipt never sends but an unrelated pending receipt rec
   assert.equal(res.status, 200);
   assert.deepEqual(await res.json(), { id: b.id });
   assert.equal(mail.length, 1);
+});
+
+test("multipart retries replace the filename without changing the selected image", async () => {
+  for (const type of ["image/png", "image/jpeg"]) {
+    const file = new File(["sample bytes"], 'private-"이름"\r\n.txt', { type });
+    const uploads = [];
+    const { elements, listeners } = applicationScreen("true", testPolicy, exampleNotice(),
+      withApproval(formScript, exampleNotice()), async (_, { body }) => {
+        uploads.push(body.getAll("image"));
+        return new Response(null, { status: 503 });
+      });
+    elements.image.files = [file];
+    await listeners.submit({ preventDefault() {} });
+    await listeners.submit({ preventDefault() {} });
+    assert.equal(elements.image.files[0], file);
+    assert.equal(uploads.length, 2);
+    for (const images of uploads) {
+      assert.equal(images.length, 1);
+      assert.equal(images[0].name, "banner");
+      assert.equal(images[0].type, type);
+      assert.deepEqual(await images[0].arrayBuffer(), await file.arrayBuffer());
+    }
+  }
 });
 
 test("only a successful fresh intake check can precede a valid submission", async () => {
@@ -2394,7 +2452,7 @@ test("lost insert response during another application's expiry needs consent and
   const { elements, listeners, ids } = applicationScreen("true", testPolicy, exampleNotice(),
     withApproval(formScript, exampleNotice()), async (_, options) => {
       const response = await send(application({ start: elements.start.value, end: elements.end.value,
-        generation: options.body.get("generation"), image: elements.image.files[0] }), env);
+        generation: options.body.get("generation"), image: options.body.get("image") }), env);
       attempts.push([response.status, await response.clone().text()]);
       return response;
     }, () => [2, 3].includes(++checks) ? new Response(null, { status: 503 }) : metadata(generation()));

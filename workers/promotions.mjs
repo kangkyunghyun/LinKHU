@@ -137,7 +137,7 @@ function message(row, event) {
   if (event === "approved") lines[0] = `홍보 신청을 승인했습니다. 승인 기간은 ${row.approved_start}부터 ${row.approved_end}까지입니다(한국 시간). 외부 배너를 지원하는 확장 버전에서만 표시할 수 있으며 실제 노출은 보장되지 않습니다.`;
   if (event === "rejected") lines[0] = `홍보 신청을 반려했습니다.\n사유\n${row.reason}`;
   if (event === "withdrawn") lines[0] = "홍보 신청 승인을 철회했습니다.";
-  lines.push(`접수 번호 ${row.id.slice(0, 12)}`, "아래 링크에서 접수 후 30일 동안 상태를 확인하세요. 다른 사람에게 공유하지 마세요.",
+  lines.push(`접수 번호 ${row.id.slice(0, 12)}`, "아래 링크에서 접수일부터 최대 30일간 상태를 확인할 수 있습니다. 조회는 더 일찍 종료될 수 있습니다. 다른 사람에게 공유하지 마세요.",
     `${origin}/promote/status/#${row.token}`);
   return lines.join("\n\n");
 }
@@ -309,10 +309,14 @@ async function apply(request, env, ctx) {
   if (!validImage(bytes, image.type)) return reply(415);
   const hash = await digest(bytes);
   const fingerprint = await digest(encoder.encode(JSON.stringify([entry, hash])));
-  // Never expose the status token on a retry.
-  const existing = () => env.DB.prepare(`SELECT a.id, a.token, a.restriction,
-    n.state='pending' AND n.attempts=0 AND n.payload_hash IS NULL AS pending
-    FROM applications a LEFT JOIN notifications n ON n.application=a.id AND n.event='received'
+  const existing = () => env.DB.prepare(`SELECT a.restriction,
+    CASE WHEN a.restriction!='stopped' THEN a.id END AS id,
+    CASE WHEN a.restriction!='stopped' THEN a.token END AS token,
+    CASE WHEN a.restriction!='stopped' THEN
+      (SELECT state='pending' AND attempts=0 AND payload_hash IS NULL
+       FROM notifications WHERE application=a.id AND event='received')
+    END AS pending
+    FROM applications a
     WHERE a.fingerprint=? AND a.policy=? AND a.expires>?`)
     .bind(fingerprint, policy, Date.now()).first();
   async function receipt({ id, token, pending, restriction }, status = 200) {
@@ -384,7 +388,8 @@ async function apply(request, env, ctx) {
   } finally {
     // Zero rows and explicit rejections are final even if the lookup throws.
     // A timeout can still commit unless another request already won.
-    if (winner ? winner.id !== id : failure !== "unknown") await discard();
+    // A stopped match hides its ID and may own this upload after a timeout.
+    if (winner?.id ? winner.id !== id : failure !== "unknown") await discard();
   }
   if (await intakeGeneration(env) !== generation) {
     // A lost write response can hide a commit before the rotation.

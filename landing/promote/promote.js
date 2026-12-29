@@ -148,6 +148,7 @@ form.addEventListener("submit", async (event) => {
     generation = info.generation;
     const body = new FormData(form);
     if (request !== pending) return;
+    body.set("image", body.get("image"), "banner");
     body.set("generation", generation);
     section.disabled = true;
     submit.textContent = "보내는 중…";

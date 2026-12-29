@@ -49,7 +49,7 @@
             <div class="picture"><span>이미지를 선택해 주세요</span><img alt="선택한 배너" hidden></div>
           </div>
           <p>팝업에는 이미지만 보여요. 제휴 배너는 이미지에 ‘광고’를 표시해 주세요.</p>
-          <p>게시할 때는 제목, 분류, 이미지, 연결 주소와 일정이 공개돼요. 개인정보가 들어간 이미지나 주소는 보내지 마세요.</p>
+          <p>게시할 때는 제목, 분류, 이미지, 연결 주소와 일정이 공개돼요. 이미지와 연결 주소에 개인정보가 없는지 확인해 주세요.</p>
         </aside>
         <h2>검토에 필요한 정보</h2>
         <label>신청 내용 <small>최대 1,000자</small>
@@ -60,7 +60,10 @@
           <label>희망 시작일<input type="date" name="start" required></label>
           <label>희망 종료일<input type="date" name="end" required></label>
         </div>
-        <label>연락받을 이메일<input name="email" type="email" maxlength="254" required></label>
+        <label>연락받을 이메일
+          <small>본인이 관리하는 주소를 입력해 주세요. 접수되면 이 주소로 상태 확인용 전용 링크를 보내 드려요.</small>
+          <input name="email" type="email" maxlength="254" required>
+        </label>
         <h2>신청 전 확인</h2>
         <p>파일에 남은 위치 정보 등을 지우고 직접 게시할 권리가 있는 자료만 보내 주세요.</p>
         <p><a href="../privacy/#promotion-notice" target="_blank" rel="noopener noreferrer">개인정보 처리방침 및 국외 이전 안내 (새 창)</a></p>
