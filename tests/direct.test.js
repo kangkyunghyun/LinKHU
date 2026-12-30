@@ -24,7 +24,7 @@ function application(generation, changes = {}) {
   return form;
 }
 
-async function fixture(t, approved = notice, enabled = true) {
+async function fixture(t, approved = notice, enabled = true, policy) {
   const { openStore, createApp } = await import("../server/direct.mjs");
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "direct-")));
   const mail = [];
@@ -51,11 +51,11 @@ async function fixture(t, approved = notice, enabled = true) {
     f.store?.db.close();
     f.store = null;
     f.store = openStore(dir, init, init ? config : f.pin());
-    f.app = await createApp(f.store, config, approved);
+    f.app = await createApp(f.store, config, approved, policy);
   };
   await f.start(true);
   f.call = (route, body, ip = config.ADMIN_IP, headers = {}) => {
-    const source = ["/intake", "/applications", "/status"].includes(route) ? { Origin: formOrigin } : { "X-LinKHU": "1", Origin: origin };
+    const source = ["/intake", "/applications", "/status", "/rights"].includes(route) ? { Origin: formOrigin } : { "X-LinKHU": "1", Origin: origin };
     return f.app.handle(new Request(origin + route, {
       method: body === undefined ? "GET" : "POST", body, headers: { ...source, ...headers },
     }), ip);
@@ -347,7 +347,8 @@ test("only the pinned ingress may supply HTTPS, host and one client IP for multi
   const { createServer } = require("node:http");
   const { Duplex } = require("node:stream");
   const { once } = require("node:events");
-  const f = await fixture(t);
+  const f = await fixture(t, notice, true, rightsPolicy);
+  f.config.RIGHTS_ENABLED = "true";
   const proxy = "10.42.0.2";
   for (const invalid of [undefined, "", "0.0.0.0", "10.0.0.0/8", "127.0.0.1", "192.0.2.1"]) {
     assert.throws(() => listener(f.app, invalid));
@@ -392,6 +393,16 @@ test("only the pinned ingress may supply HTTPS, host and one client IP for multi
   assert.match(await request("GET /admin", forward(f.config.ADMIN_IP) + "\r\nX-LinKHU: 1"), /^HTTP\/1.1 401/);
   assert.match(await request("GET /admin", forward(visitor) + auth), /^HTTP\/1.1 403/);
   assert.match(await request("GET /admin", forward(f.config.ADMIN_IP) + auth), /^HTTP\/1.1 200/);
+  const checkRights = await request("GET /rights", get(visitor));
+  assert.match(checkRights, /^HTTP\/1.1 200/);
+  const bytesRights = Buffer.from(JSON.stringify(rightsData(f.store.rightsGeneration())));
+  const send = source => request("POST /rights", [source, "Content-Type: text/plain;charset=UTF-8",
+    "Content-Length: " + bytesRights.length].join("\r\n"), bytesRights);
+  assert.match(await send(forward(visitor)), /^HTTP\/1.1 403/);
+  assert.match(await send(get(visitor)), /^HTTP\/1.1 204/);
+  assert.match(await request("GET /admin/rights/0", forward(visitor) + auth), /^HTTP\/1.1 403/);
+  assert.match(await request("GET /admin/rights/0", forward(f.config.ADMIN_IP) + auth), /rights@example.org/);
+  assert.equal(f.mail.length, 0);
   const body = new Response(application(await f.generation()));
   const bytes = Buffer.from(await body.arrayBuffer());
   const upload = (data = bytes) => request("POST /applications", [forward(visitor), "Origin: " + formOrigin,
@@ -899,4 +910,292 @@ test("direct retries consume one displayed count per application and notificatio
   assert.equal((await retry(a, "2")).status, 204);
   assert.equal((await retry(a, "3")).status, 409);
   assert.equal(remote.callCount(), before + 4);
+});
+
+const rightsPolicy = {
+  approved: true, origin, version: "fixture-1", since: "2000-01-01T00:00:00.000Z",
+  recipient: "Example", contact: "desk@example.org", retention: "test", copies: "test", reply: "test",
+  rights: { basis: "rights", consent: false }, inquiry: { basis: "inquiry", consent: true },
+  misdelivery: { basis: "recipient", consent: true }, connection: { basis: "connection", consent: false },
+};
+
+function rightsData(generation, changes) {
+  return { id: crypto.randomUUID(), generation, version: rightsPolicy.version, kind: "열람", scope: "전체",
+    sections: ["항목과 내용", "수집 및 이용 목적", "보유 및 이용 기간", "제3자 제공 현황", "동의 사실과 내용"],
+    email: "rights@example.org", consent: false, transfer: true, ...changes };
+}
+
+test("rights intake needs a separate complete effective release and an exact source", async t => {
+  const f = await fixture(t, null, false);
+  f.config.RIGHTS_ENABLED = "true";
+  assert.equal((await f.call("/rights")).status, 503);
+  const { createApp } = await import("../server/direct.mjs");
+  for (const invalid of [{ approved: false }, { version: "" }, { since: "2099-12-31T23:59:59.000Z" },
+    { since: "invalid" }, { contact: " " }, { recipient: "" }, { origin: "https://other.example.org" },
+    { retention: "" }, { misdelivery: null }, { inquiry: null }, { connection: {} }, { copies: "" }, { reply: "" }]) {
+    f.app = await createApp(f.store, f.config, null, { ...rightsPolicy, ...invalid });
+    assert.equal((await f.call("/rights")).status, 503);
+    assert.equal((await f.call("/rights", "{}")).status, 503);
+  }
+  f.app = await createApp(f.store, f.config, null, rightsPolicy);
+  for (const Origin of ["null", origin, formOrigin + ".example.org"]) {
+    const result = await f.call("/rights", undefined, undefined, { Origin });
+    assert.equal(result.status, 403);
+    assert.equal(result.headers.has("Access-Control-Allow-Origin"), false);
+  }
+  assert.equal((await f.call("/rights?test")).status, 404);
+  const response = await f.call("/rights");
+  assert.equal(response.headers.get("Access-Control-Allow-Origin"), formOrigin);
+  assert.equal(response.headers.get("Cache-Control"), "no-store");
+  assert.deepEqual(await response.json(), { generation: f.store.rightsGeneration(), version: rightsPolicy.version });
+  assert.equal((await f.call("/intake")).status, 503);
+  assert.equal(f.mail.length, 0);
+});
+
+test("rights requests use bounded choices, purpose-specific consent and independent quotas", async t => {
+  const f = await fixture(t, notice, true, rightsPolicy);
+  assert.equal((await f.call("/rights")).status, 503);
+  f.config.RIGHTS_ENABLED = "true";
+  const g = f.store.rightsGeneration();
+  let ip = 0;
+  const post = changes => f.call("/rights", JSON.stringify(rightsData(g, changes)), "198.51.100." + ++ip);
+  for (const invalid of [{ kind: "other" }, { scope: "link" }, { consent: true }, { transfer: false }, { id: "x" },
+    { email: "test" }, { email: "a@example.org,b@example.org" }, { file: "file" }, { note: "free" },
+    { sections: [] }, { sections: ["free"] }, { sections: ["항목과 내용", "항목과 내용"] }, { kind: "삭제" },
+    { kind: "오발송 신고", sections: [] }, { kind: "일반 문의", sections: [] }, { transfer: undefined }]) {
+    assert.equal((await post(invalid)).status, 400);
+  }
+  assert.equal((await post({ version: "old" })).status, 409);
+  assert.equal((await post({ generation: "bad" })).status, 409);
+  assert.equal((await f.call("/rights", "x".repeat(1025))).status, 413);
+  assert.equal((await f.call("/rights", new FormData())).status, 415);
+  assert.equal((await f.admin("/rights/0")).status, 200);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM rights_requests").get().n, 0);
+  for (const kind of ["정정", "삭제", "처리 정지", "동의 철회", "이의 제기", "오발송 신고", "번호 분실", "일반 문의"]) {
+    const response = await post({ kind, sections: [], consent: ["오발송 신고", "번호 분실", "일반 문의"].includes(kind) });
+    assert.equal(response.status, 204);
+    assert.equal(await response.text(), "");
+  }
+  for (let i = 0; i < 6; i++) {
+    assert.equal((await f.call("/rights")).status, i === 5 ? 429 : 200);
+    assert.equal((await f.call("/rights", JSON.stringify(rightsData(g)))).status, i >= 3 ? 429 : 204);
+  }
+  assert.equal((await f.call("/intake")).status, 200);
+  assert.equal(f.mail.length, 0);
+});
+
+test("rights duplicate, restart, late replay, human audit and separate destruction", async t => {
+  const f = await fixture(t, notice, true, rightsPolicy);
+  f.config.RIGHTS_ENABLED = "true";
+  const g = await f.generation();
+  await f.call("/applications", application(g));
+  const snapshot = () => f.store.db.prepare("SELECT * FROM applications JOIN notifications ON application=applications.id").all();
+  const before = snapshot();
+  const request = rightsData(f.store.rightsGeneration(), { email: "test@example.org" });
+  const body = JSON.stringify(request);
+  const submit = () => f.call("/rights", body);
+  const responses = await Promise.all([submit(), submit()]);
+  assert.deepEqual(responses.map(r => r.status), [204, 204]);
+  assert.equal((await f.call("/rights", JSON.stringify({ ...request, email: "other@example.org" }))).status, 409);
+  const first = f.store.db.prepare("SELECT * FROM rights_requests").get();
+  assert.equal(first.version, rightsPolicy.version);
+  assert.equal(first.transfer, 1);
+  assert.equal(first.consent, 0);
+  assert.ok(Math.abs(first.received - Date.now()) < 10000);
+  await f.start(false);
+  assert.equal((await submit()).status, 204);
+  assert.deepEqual(f.store.db.prepare("SELECT * FROM rights_requests").all(), [first]);
+  assert.deepEqual(snapshot(), before);
+  assert.equal(f.mail.length, 1);
+  f.store.db.exec("UPDATE rights_requests SET received=received-40*86400000");
+  await f.app.expire();
+  f.config.RIGHTS_ENABLED = "false";
+  assert.equal((await f.call("/admin/rights/0")).status, 401);
+  assert.equal((await f.call("/admin/rights", first.record_key)).status, 401);
+  assert.equal((await f.call("/admin/rights/0", undefined, "192.0.2.99")).status, 403);
+  const [row] = await (await f.admin("/rights/0")).json();
+  assert.equal(row.email, first.email);
+  assert.equal(row.received, first.received - 40 * 86400000);
+  assert.equal(row.id, undefined);
+  assert.equal((await f.admin("/rights", "")).status, 400);
+  assert.equal((await f.admin("/rights", row.record_key)).status, 204);
+  assert.equal((await f.admin("/rights", row.record_key)).status, 404);
+  assert.deepEqual(await (await f.admin("/rights/0")).json(), []);
+  assert.deepEqual(snapshot(), before);
+  assert.equal(await f.generation(), g);
+  const events = f.events().filter(e => e.task.startsWith("rights-"));
+  for (const [task, outcome] of [["rights-list", "200"], ["rights-erase", "204"]]) {
+    assert.deepEqual(JSON.parse(events.find(e => e.task === task && e.outcome === outcome).targets), [row.record_key]);
+  }
+  for (const value of [row.email, request.id, request.kind, request.scope, first.sections]) assert.ok(!JSON.stringify(events).includes(value));
+  await f.start(false);
+  f.config.RIGHTS_ENABLED = "true";
+  assert.equal((await submit()).status, 409);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM rights_requests").get().n, 0);
+  assert.equal(f.mail.length, 1);
+});
+
+test("rights erasure rolls back on audit failure and stops further submissions", async t => {
+  const f = await fixture(t, null, false, rightsPolicy);
+  f.config.RIGHTS_ENABLED = "true";
+  const g = f.store.rightsGeneration();
+  const body = JSON.stringify(rightsData(g));
+  assert.equal((await f.call("/rights", body)).status, 204);
+  const [row] = await (await f.admin("/rights/0")).json();
+  f.store.db.exec(`CREATE TEMP TRIGGER fail BEFORE INSERT ON audit.events WHEN NEW.outcome='204'
+    BEGIN SELECT raise(ABORT,'offline'); END;`);
+  assert.equal((await f.admin("/rights", row.record_key)).status, 503);
+  assert.equal(f.store.rightsGeneration(), g);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM rights_requests").get().n, 1);
+  assert.equal((await f.admin("/rights/0")).status, 503);
+  assert.equal((await f.call("/rights", body)).status, 503);
+  assert.equal(f.mail.length, 0);
+});
+
+async function rightsScreen(fetch, policy = rightsPolicy) {
+  const options = await import("../landing/promote/rights/policy.mjs");
+  const directory = path.join(__dirname, "../landing/promote/rights");
+  const source = fs.readFileSync(path.join(directory, "form.js"), "utf8").replace(/^import .*;\n/, "");
+  const window = new EventTarget();
+  const element = () => ({
+    children: [], append(...items) { this.children.push(...items); }, add() {},
+    focus() { this.focused = true; }, reset() {},
+  });
+  const elements = { kind: element(), scope: element(), email: element(), japan: element(), use: element() };
+  const fieldset = { disabled: true };
+  const form = { ...element(), hidden: true, elements, querySelector: () => fieldset, reportValidity: () => true };
+  const ids = { rights: form, result: element(), closed: element(), sections: element(), basis: element(),
+    terms: element(), reply: element(), "use-label": element() };
+  const document = { getElementById: id => ids[id], createElement: element };
+  require("node:vm").runInNewContext(source, { ...options, approvedRights: policy, fetch, window, document,
+    crypto, AbortSignal, AbortController, Option: function () {} });
+  return { form, ids, window, ...elements, submit: () => form.onsubmit({ preventDefault() {} }) };
+}
+
+test("rights form stays local until confirmation and recovers a lost receipt without resending automatically", async t => {
+  const f = await fixture(t, null, false, rightsPolicy);
+  const { approvedRights } = await import("../landing/promote/rights/policy.mjs");
+  assert.equal(approvedRights, null);
+  assert.equal((await rightsScreen(assert.fail, approvedRights)).form.hidden, true);
+  const html = fs.readFileSync(path.join(__dirname, "../landing/promote/rights/index.html"), "utf8");
+  assert.match(html, /connect-src 'none'/);
+  assert.doesNotMatch(html, /type="file"|textarea|https?:\/\//);
+  f.config.RIGHTS_ENABLED = "true";
+  const calls = [];
+  const gate = Promise.withResolvers();
+  const screen = await rightsScreen(async (url, options) => {
+    assert.equal(url, origin + "/rights");
+    assert.equal(options.credentials, "omit");
+    assert.equal(options.referrerPolicy, "no-referrer");
+    calls.push(options.body);
+    await gate.promise;
+    const response = await f.call("/rights", options.body);
+    if (calls.length === 2) throw Error("lost");
+    return response;
+  });
+  screen.kind.value = "오발송 신고";
+  screen.scope.value = "안내 메일";
+  screen.email.value = "rights@example.org";
+  screen.kind.onchange();
+  assert.equal(screen.use.required, true);
+  screen.japan.checked = true;
+  await screen.submit();
+  screen.use.checked = true;
+  screen.japan.checked = false;
+  await screen.submit();
+  assert.equal(calls.length, 0);
+  screen.japan.checked = true;
+  const first = screen.submit();
+  await screen.submit();
+  assert.equal(calls.length, 1);
+  gate.resolve();
+  await first;
+  assert.match(screen.ids.result.textContent, /접수 여부/);
+  assert.equal(calls.length, 2);
+  await screen.submit();
+  assert.deepEqual(calls, [undefined, calls[1], undefined, calls[1]]);
+  assert.equal(screen.form.hidden, true);
+  assert.equal(screen.ids.result.focused, true);
+  assert.match(screen.ids.result.textContent, /접수했어요/);
+  await screen.submit();
+  assert.equal(calls.length, 4);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM rights_requests").get().n, 1);
+  assert.equal(f.mail.length, 0);
+});
+
+test("rights screen cancels a late check, handles a stale version and never sends after refusal", async () => {
+  const gate = Promise.withResolvers();
+  let calls = 0;
+  const screen = await rightsScreen(async (url, options) => {
+    assert.equal(options.body, undefined);
+    if (++calls === 1) await gate.promise;
+    return Response.json({ version: "other", generation: "a".repeat(32) });
+  });
+  screen.kind.value = "열람";
+  screen.kind.onchange();
+  screen.japan.checked = true;
+  await screen.submit();
+  assert.equal(calls, 0);
+  const box = screen.ids.sections.children[0].children[0];
+  assert.equal(box.focused, true);
+  box.checked = true;
+  const first = screen.submit();
+  screen.window.dispatchEvent(new Event("pagehide"));
+  gate.resolve();
+  await first;
+  await screen.submit();
+  assert.equal(calls, 1);
+  screen.japan.checked = true;
+  await screen.submit();
+  assert.match(screen.ids.result.textContent, /보내지 않았어요/);
+  assert.equal(screen.japan.checked, false);
+  assert.equal(calls, 2);
+});
+
+test("rights pages record only the rows shown and stale file pairs cannot revive a request", async t => {
+  const f = await fixture(t, null, false, rightsPolicy);
+  f.config.RIGHTS_ENABLED = "true";
+  const g = f.store.rightsGeneration();
+  for (let i = 0; i < 21; i++) {
+    const body = JSON.stringify(rightsData(g, { email: "case" + i + "@example.org" }));
+    assert.equal((await f.call("/rights", body, "192.0.2." + (i + 1))).status, 204);
+  }
+  const first = await (await f.admin("/rights/0")).json();
+  const second = await (await f.admin("/rights/1")).json();
+  assert.equal(first.length, 20);
+  assert.equal(second.length, 1);
+  assert.deepEqual(f.events().filter(row => row.task === "rights-list" && row.outcome === "200")
+    .map(row => JSON.parse(row.targets)), [first, second].map(rows => rows.map(row => row.record_key)));
+  const data = path.join(f.dir, "intake.sqlite");
+  const audit = path.join(f.config.AUDIT_DIR, "audit.sqlite");
+  const pair = [data, audit].map(file => fs.readFileSync(file));
+  assert.equal((await f.admin("/rights", first[0].record_key)).status, 204);
+  f.store.db.close();
+  f.store = null;
+  f.pin();
+  assert.equal(fs.readFileSync(data).includes(Buffer.from("case0@example.org")), false);
+  [data, audit].forEach((file, index) => fs.writeFileSync(file, pair[index]));
+  const { openStore } = await import("../server/direct.mjs");
+  assert.throws(() => openStore(f.dir, false, f.config), /Unconfirmed database/);
+});
+
+test("rights check and post failures distinguish a refusal from an uncertain receipt", async () => {
+  for (const failure of ["get", 429, 503, 409]) {
+    let calls = 0;
+    const screen = await rightsScreen(async () => {
+      if (++calls === 1) {
+        if (failure === "get") throw Error("offline");
+        return Response.json({ version: rightsPolicy.version, generation: "1".repeat(32) });
+      }
+      return new Response(null, { status: failure });
+    });
+    screen.kind.value = "처리 정지";
+    screen.scope.value = "전체";
+    screen.kind.onchange();
+    screen.japan.checked = true;
+    await screen.submit();
+    assert.equal(calls, failure === "get" ? 1 : 2);
+    assert.match(screen.ids.result.textContent, failure === "get" ? /보내지 않았어요/
+      : failure === 429 ? /한도/ : /확인/);
+  }
 });

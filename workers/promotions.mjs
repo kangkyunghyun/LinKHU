@@ -11,7 +11,7 @@ const hex = (bytes) => Array.from(bytes, (byte) => byte.toString(16).padStart(2,
 const random = () => hex(crypto.getRandomValues(new Uint8Array(32)));
 const digest = async (bytes) => hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
 const date = (ms = Date.now()) => new Date(ms + 9 * 3600000).toISOString().slice(0, 10);
-const mailAddress = /^[a-z0-9_+%-]+(?:\.[a-z0-9_+%-]+)*@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
+export const mailAddress = /^[a-z0-9_+%-]+(?:\.[a-z0-9_+%-]+)*@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
 const headers = {
   "Access-Control-Allow-Origin": origin,
   "Access-Control-Allow-Methods": "GET, POST",
@@ -96,7 +96,7 @@ function validImage(bytes, type) {
   return false;
 }
 
-async function readBody(request, limit) {
+export async function readBody(request, limit) {
   if (!request.body) return reply(400);
   if (Number(request.headers.get("Content-Length")) > limit) return reply(413);
   const reader = request.body.getReader();
@@ -479,7 +479,7 @@ async function publication(file, originalHash) {
   return btoa(binary);
 }
 
-function authorized(request, env) {
+export function authorized(request, env) {
   const secret = env.ADMIN_TOKEN;
   const supplied = request.headers.get("Authorization");
   return typeof secret === "string" && /^[a-f0-9]{64}$/.test(secret)

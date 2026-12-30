@@ -3269,3 +3269,30 @@ test("two admin screens can claim only the attempt each actually displayed", asy
   assert.equal((await call(route + "/retry/rejected", "3")).status, 409);
   assert.equal(remote.callCount(), before + 3);
 });
+
+test("rights desk reads only requests, confirms disposal and clears the reply address on logout", async () => {
+  const row = { record_key: "a".repeat(32), kind: "삭제", scope: "전체", email: "reply@example.org",
+    received: Date.parse("2026-02-23T15:00:00Z") };
+  const calls = [];
+  for (const proceed of [false, true]) {
+    calls.length = 0;
+    const desk = retryDesk(async (path, body) => {
+      calls.push([path, body]);
+      return body ? new Response(null, { status: 204 }) : Response.json(calls.length === 1 ? [row] : []);
+    }, proceed);
+    desk.get("login").onsubmit({ preventDefault() {}, submitter: { id: "rights-login" } });
+    await new Promise(setImmediate);
+    const queue = desk.get("queue");
+    assert.equal(desk.get("applications").hidden, true);
+    assert.equal(queue.focused, true);
+    assert.match(queue.children[1].textContent, /2026-02-24 접수.*2026-03-05까지 안내 점검.*reply@example.org/);
+    queue.children[1].children[0].onclick();
+    await new Promise(setImmediate);
+    assert.equal(desk.confirmations(), 1);
+    const list = ["admin/rights/0", undefined];
+    assert.deepEqual(calls, proceed ? [list, ["admin/rights", row.record_key], list] : [list]);
+    if (proceed) assert.equal(queue.children.length, 1);
+    desk.window.dispatchEvent(new Event("pagehide"));
+    assert.equal(queue.children.length, 0);
+  }
+});

@@ -27,9 +27,14 @@
       <label>관리자 토큰<input type="password" id="token" required autocomplete="off" maxlength="64"></label>
       <p>이 탭을 새로 열거나 새로고침하면 다시 입력해야 해요.</p>
       <button>관리자 로그인</button>
+      <button id="rights-login" class="secondary">개인정보 요청만 확인</button>
     </form>
     <div id="desk" hidden>
-      <section aria-label="신청 목록">
+      <section id="rights-desk" aria-label="개인정보 요청" hidden>
+        <button id="rights-list" class="secondary">개인정보 요청 처음부터 보기</button>
+        <div id="queue" tabindex="-1"></div>
+      </section>
+      <section id="applications" aria-label="신청 목록">
         <div class="tools">
           <label>신청 상태<select id="filter"><option value="">전체</option></select></label>
           <button id="refresh" class="secondary">새로고침</button>

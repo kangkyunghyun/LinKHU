@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex,nofollow">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob:; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>개인정보 권리 요청 | LinKHU</title>
+  <link rel="icon" href="../../assets/linkhu-icon.png">
+  <link rel="stylesheet" href="../../landing.css">
+  <link rel="stylesheet" href="../promote.css">
+  <link rel="stylesheet" href="../review.css">
+  <script src="../../theme.js"></script>
+  <script type="module" src="form.js"></script>
+</head>
+<body>
+  <header>
+    <a href="../../"><img src="../../assets/linkhu-icon.png" width="28" height="28" alt="">LinKHU</a>
+    <a href="../../">홈페이지로 돌아가기</a>
+  </header>
+  <main>
+    <h1>개인정보 권리 요청</h1>
+    <p>홍보 신청이나 홍보용 동의 없이도 문의할 수 있어요. 번호를 잃어버리거나 다른 사람의 메일을 받은 경우에도 privacy@nageunelab.com으로 알려 주세요. 링크나 확인번호, 받은 메일을 보내지 마세요.</p>
+    <p id="reply"></p>
+    <p id="closed">현재 웹 요청은 받지 않아요.</p>
+    <form id="rights" hidden method="post" autocomplete="off">
+      <fieldset disabled>
+        <legend>요청 내용</legend>
+        <label>종류<select name="kind" required><option value="">선택해 주세요</option></select></label>
+        <label>대상<select name="scope" required><option value="">선택해 주세요</option></select></label>
+        <div id="sections" role="group" aria-label="열람할 내용" hidden>
+          <p>열람할 내용을 하나 이상 선택해 주세요.</p>
+        </div>
+        <label>회신받을 이메일 주소<input type="email" name="email" required maxlength="254" autocomplete="off"></label>
+        <p>담당자가 요청을 확인한 뒤 필요한 경우 본인이나 대리인 확인 방법을 안내해요. 보내는 즉시 신청 정보가 바뀌거나 발송이 중단되지는 않아요.</p>
+        <h2>요청 처리와 국외 이전</h2>
+        <p id="basis"></p>
+        <p id="terms"></p>
+        <p>동의하지 않으려면 선택하지 마세요. 이 웹 요청만 제한되며 위 이메일로 문의할 수 있어요.</p>
+        <label class="check" id="use-label" hidden><input name="use" type="checkbox">위 안내에서 동의가 필요한 개인정보 수집·이용에 동의합니다.</label>
+        <label class="check"><input name="japan" type="checkbox" required>이 요청을 위해 위 항목을 일본으로 이전하는 데 동의합니다.</label>
+        <button type="submit">권리 요청 보내기</button>
+      </fieldset>
+    </form>
+    <p role="status" tabindex="-1" id="result"></p>
+  </main>
+</body>
+</html>
