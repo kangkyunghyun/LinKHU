@@ -1208,21 +1208,29 @@ const fragment = "#v2." + "a".repeat(64);
 
 function statusScreen(fetch, open = true, hash = fragment) {
   const fields = {
-    detail: { hidden: true, replaceChildren() { this.cleared = true; } },
-    notice: { textContent: "", focus() {} }, state: { focus() { this.focused = true; } },
+    detail: { hidden: true }, description: {},
+    notice: { textContent: "", focus() { this.focused = true; } }, state: { focus() { this.focused = true; } },
     lookup: { hidden: true }, verification: { hidden: true }, duration: { hidden: true },
-    code: { value: confirmation, reportValidity() { return /^[a-f0-9]{32}$/.test(this.value); } },
+    code: { value: "", reportValidity() { return /^[a-f0-9]{32}$/.test(this.value); } },
   };
   const window = new EventTarget();
+  const location = { hash, pathname: "/promote/status/", get href() { return this.pathname + this.hash; } };
   let path;
   const source = pageScript("status");
   require("node:vm").runInNewContext(open ? source.replace('const statusOrigin = "";', 'const statusOrigin = "' + lookupOrigin + '";') : source, {
     window, get: id => fields[id] ??= {}, states: { live: "게시 중", ended: "승인 기간 종료" },
-    location: { hash, pathname: "/promote/status/" }, history: { replaceState(_, unused, value) { path = value; } },
-    URL, AbortSignal, fetch,
+    location, history: { replaceState(_, unused, value) { path = value; location.hash = ""; } },
+    URL, AbortSignal, AbortController, fetch,
   });
   assert.equal(path, "/promote/status/");
-  return { fields, window };
+  assert.equal(location.hash, "");
+  function navigate(next, pop = true) {
+    location.hash = next;
+    if (pop) window.dispatchEvent(new Event("popstate"));
+    window.onhashchange();
+    assert.equal(location.hash, "");
+  }
+  return { fields, window, navigate };
 }
 
 test("only an enabled static page with a new link, code and user action can contact the server", async () => {
@@ -1287,6 +1295,7 @@ test("leaving status removes details and ignores delayed success or failure on r
       assert.doesNotMatch(fields.notice.textContent, /일본/);
       continue;
     }
+    fields.code.value = confirmation;
     fields.lookup.onclick({ isTrusted: false });
     assert.equal(calls, 0);
     fields.lookup.onclick({ isTrusted: true });
@@ -1301,16 +1310,109 @@ test("leaving status removes details and ignores delayed success or failure on r
       assert.equal(fields.description.textContent, `게시 기간 ${entry.start} ~ ${entry.end} (한국 시간)`);
     }
     window.dispatchEvent(new Event("pagehide"));
+    window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
     const notice = fields.notice.textContent;
     assert.match(notice, /안내 메일의 링크를 다시 열어/);
     if (timing === "failed") pending.reject(503);
     else pending.resolve(entry);
     await new Promise(setImmediate);
-    assert.equal(fields.detail.cleared, true);
+    assert.equal(fields.state.textContent, "");
+    assert.equal(fields.description.textContent, "");
     assert.equal(fields.detail.hidden, true);
     assert.equal(fields.notice.textContent, notice);
     if (timing !== "loaded") assert.equal(fields.receipt, undefined);
   }
+});
+
+test("switching links clears the first proof and result and ignores a late response", async () => {
+  for (const timing of ["input", "loaded", "delayed", "failed"]) {
+    const calls = [];
+    const first = Promise.withResolvers();
+    const { fields, navigate } = statusScreen(async (_, options) => {
+      calls.push(options);
+      return options.body === proof(fragment.slice(4)) ? first.promise : Response.json({ state: "ended" });
+    });
+    const click = () => fields.lookup.onclick({ isTrusted: true });
+    fields.code.value = confirmation;
+    const previous = timing === "input" ? undefined : click();
+    if (timing === "loaded") {
+      first.resolve(Response.json({ state: "live" }));
+      await previous;
+      assert.equal(fields.state.textContent, "게시 중");
+    }
+    const next = "b".repeat(64);
+    navigate("#v2." + next, timing !== "input");
+    if (timing === "delayed" || timing === "failed") assert.equal(calls[0].signal.aborted, true);
+    assert.equal(fields.code.value, "");
+    assert.equal(fields.detail.hidden, true);
+    assert.equal(fields.state.textContent, "");
+    assert.equal(fields.description.textContent, "");
+    assert.equal(fields.lookup.hidden, false);
+    await click();
+    assert.equal(calls.length, previous ? 1 : 0);
+    fields.code.value = "2".repeat(32);
+    await click();
+    assert.equal(calls.at(-1).body, next + "." + "2".repeat(32));
+    if (timing === "failed") first.reject(new Error("offline"));
+    else first.resolve(Response.json({ state: "live" }));
+    await previous;
+    assert.equal(fields.state.textContent, "승인 기간 종료");
+    assert.equal(fields.state.focused, true);
+    assert.equal(fields.notice.textContent, "");
+    navigate("#invalid");
+    assert.equal(fields.state.textContent, "");
+    assert.equal(fields.lookup.hidden, true);
+    assert.match(fields.notice.textContent, /다시 열어/);
+    assert.equal(calls.length, previous ? 2 : 1);
+  }
+});
+
+test("lookup errors require reopening the link and history never repeats a request", async () => {
+  for (const status of [404, 429, 503]) {
+    let count = 0;
+    const { fields, navigate } = statusScreen(async () => {
+      count++;
+      return new Response(null, { status });
+    });
+    fields.code.value = confirmation;
+    await fields.lookup.onclick({ isTrusted: true });
+    assert.match(fields.notice.textContent, /메일의 링크를 다시 열어/);
+    assert.equal(fields.notice.focused, true);
+    assert.equal(fields.lookup.hidden, true);
+    navigate(fragment);
+    assert.equal(fields.code.value, "");
+    assert.equal(fields.lookup.hidden, false);
+    navigate("");
+    assert.equal(fields.lookup.hidden, true);
+    assert.equal(count, 1);
+  }
+  let calls = 0;
+  const { fields, navigate } = statusScreen(() => calls++, false);
+  navigate(fragment);
+  fields.code.value = confirmation;
+  await fields.lookup.onclick({ isTrusted: true });
+  assert.equal(calls, 0);
+  assert.equal(fields.lookup.hidden, true);
+  assert.doesNotMatch(fields.notice.textContent, /일본/);
+});
+
+test("a stale single-link script cannot enable lookup in the new page", () => {
+  const dir = path.join(promoteDir, "status");
+  assert.match(fs.readFileSync(path.join(dir, "index.html"), "utf8"), /src="links\.js"/);
+  const entry = fs.readFileSync(path.join(dir, "links.js"), "utf8");
+  const fields = { lookup: { onclick: assert.fail }, verification: {}, duration: {}, notice: {} };
+  const window = {};
+  let replaced;
+  require("node:vm").runInNewContext(entry.replace(/^import .*;\n/, ""), {
+    window, document: { getElementById: id => fields[id] },
+    location: { pathname: "/promote/status/" }, history: { replaceState(_, unused, value) { replaced = value; } },
+  });
+  window.onhashchange();
+  assert.equal(replaced, "/promote/status/");
+  assert.equal(fields.lookup.onclick, null);
+  assert.equal(fields.lookup.hidden, true);
+  assert.equal(fields.verification.hidden, true);
+  assert.match(fields.notice.textContent, /다시 열어/);
 });
 
 test("unmigrated database never stores an original", async t => {
@@ -1645,8 +1747,8 @@ test("provider conflicts on retry are never reported as accepted", async t => {
 
 test("ended approval does not imply display", async () => {
   const { fields } = statusScreen(async () => Response.json({ state: "ended", start: today(-2), end: today(-1) }));
-  fields.lookup.onclick({ isTrusted: true });
-  await new Promise(setImmediate);
+  fields.code.value = confirmation;
+  await fields.lookup.onclick({ isTrusted: true });
   assert.match(fields.description.textContent, /승인 기간/);
   assert.doesNotMatch(fields.description.textContent, /게시 기간/);
 });
