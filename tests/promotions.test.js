@@ -225,7 +225,9 @@ function withApproval(source, block) {
     .replace(/^const approvedNotice = .*;$/m, () => "const approvedNotice = " + JSON.stringify(block) + ";");
 }
 
-function checkNotice(html, policy, source) {
+// A release needs an independently reviewed contact. Fixtures never authorize a release.
+const approvedHostingContact = "";
+function checkNotice(html, policy, source, hostingContact = approvedHostingContact) {
   const open = html.match(/<form data-open="(true|false)"/)[1];
   const date = html.match(/name="policy" value="([^"]*)"/)[1];
   const announcement = policy.split('id="promotion-notice"')[1].split("<h2")[0];
@@ -269,11 +271,12 @@ function checkNotice(html, policy, source) {
     assert.equal(page.split('id="application-notice"').length, 2);
     assert.equal(page.split("<table").length, content.split("<table").length);
   }
-  for (const [provider, contact] of [["oracle", "hosting@example.org"], ["resend", "support@resend.com"]]) {
+  assert.ok(hostingContact);
+  for (const [provider, contact] of [["oracle", hostingContact], ["resend", "support@resend.com"]]) {
     const marker = 'id="' + provider + '-terms">';
     assert.ok(content.includes(marker));
     const before = content.split(marker)[0];
-    assert.ok(before.slice(before.lastIndexOf("<p>")).includes(contact));
+    assert.equal(before.slice(before.lastIndexOf("<p>")), "<p>" + contact + " <span ");
   }
 }
 
@@ -318,7 +321,7 @@ const formPage = fs.readFileSync(path.join(promoteDir, "index.html"), "utf8");
 const privacyPage = fs.readFileSync(path.join(promoteDir, "../privacy/index.html"), "utf8");
 const formScript = fs.readFileSync(path.join(promoteDir, "promote.js"), "utf8");
 
-function rejectWrongLabels(html, policy, source) {
+function rejectWrongLabels(html, policy, source, hostingContact) {
   const { consent, transfer } = consentLabels;
   for (const [first, second] of [
     [consent, consent], [transfer, transfer], [transfer, consent],
@@ -326,7 +329,7 @@ function rejectWrongLabels(html, policy, source) {
   ]) {
     const changed = html.replace(/(name="(consent|transfer)" value="yes" required>)[^<]+/g,
       (_, input, name) => input + (name === "consent" ? first : second));
-    assert.throws(() => checkNotice(changed, policy, source), assert.AssertionError);
+    assert.throws(() => checkNotice(changed, policy, source, hostingContact), assert.AssertionError);
   }
 }
 
@@ -346,27 +349,35 @@ test("the approved explanation and transfer table precede both opt-ins", () => {
     .replace(/name="policy" value="[^"]*"/, 'name="policy" value="' + testPolicy + '"');
   const policy = '<h3 id="promotion-notice" data-effective="' + testPolicy + '">공지</h3>' + block;
   const { oracle, resend } = exampleTerms;
+  assert.throws(() => checkNotice(form, policy, source), assert.AssertionError);
+  const fixtureContact = "hosting@example.org";
+  const checkExample = (page, terms, script) => checkNotice(page, terms, script, fixtureContact);
+  for (const contact of ["other@example.org", "x" + fixtureContact, fixtureContact + ".invalid"]) {
+    const other = approved.replace(fixtureContact, contact);
+    assert.throws(() => checkExample(form.replace(approved, other), policy.replace(approved, other),
+      withApproval(formScript, other)), assert.AssertionError);
+  }
   for (const open of ["false", "true"]) {
     const html = form.replace(/data-open="\w+"/, 'data-open="' + open + '"');
-    checkNotice(html, policy, source);
-    rejectWrongLabels(html, policy, source);
+    checkExample(html, policy, source);
+    rejectWrongLabels(html, policy, source, fixtureContact);
     const differentApproval = withApproval(formScript, approved.replace("7일", "30일"));
-    assert.throws(() => checkNotice(html, policy, differentApproval), assert.AssertionError);
+    assert.throws(() => checkExample(html, policy, differentApproval), assert.AssertionError);
     for (const changed of [
       approved.replace("7일", "30일"), approved.replace("발송일부터 30일</td>", "발송일부터 7일</td>"),
       approved.replace(/<table>.*<\/table>/, ""), approved.replace(/<p>수집.*?<\/p>/, ""),
       approved.replace("<td>일본</td>", "<td>미정</td>"),
       exampleNotice({ oracle: resend, resend }), exampleNotice({ oracle: resend, resend: oracle }),
     ]) {
-      assert.throws(() => checkNotice(html.replace(approved, changed), policy, source));
-      assert.throws(() => checkNotice(html, policy.replace(approved, changed), source));
-      assert.throws(() => checkNotice(html.replace(approved, changed), policy.replace(approved, changed), source));
+      assert.throws(() => checkExample(html.replace(approved, changed), policy, source));
+      assert.throws(() => checkExample(html, policy.replace(approved, changed), source));
+      assert.throws(() => checkExample(html.replace(approved, changed), policy.replace(approved, changed), source));
     }
-    assert.throws(() => checkNotice(html, policy.replace(testPolicy, today(1)), source));
-    assert.throws(() => checkNotice(html, policy.replace("공지", "시행일 미정"), source));
+    assert.throws(() => checkExample(html, policy.replace(testPolicy, today(1)), source));
+    assert.throws(() => checkExample(html, policy.replace("공지", "시행일 미정"), source));
     const misplaced = html.replace(block, "").replace(/(<label class="check">.*?<\/label>)/, "$1" + block);
-    assert.throws(() => checkNotice(misplaced, policy, source));
-    assert.throws(() => checkNotice(html.replace('name="consent"', 'checked name="consent"'), policy, source));
+    assert.throws(() => checkExample(misplaced, policy, source));
+    assert.throws(() => checkExample(html.replace('name="consent"', 'checked name="consent"'), policy, source));
   }
 });
 
@@ -1187,17 +1198,43 @@ test("last KST date blocks approval after decoding and preserves rejection, futu
   elements.approve.onsubmit({ preventDefault() {} });
 });
 
+test("a mistaken status link clears the address without looking anything up", () => {
+  const html = fs.readFileSync(path.join(promoteDir, "status/index.html"), "utf8");
+  assert.match(html, /접수일부터 최대 30일간.*더 일찍 종료/);
+  for (const hash of ["#invalid", "#" + "a".repeat(64)]) {
+    const fields = { detail: { replaceChildren() {} } };
+    let path, calls = 0;
+    const window = new EventTarget();
+    require("node:vm").runInNewContext(pageScript("status"), {
+      window, get: id => fields[id] ??= {}, location: { hash, pathname: "/promote/status/" },
+      history: { replaceState(a, b, value) { path = value; } }, api() { calls++; },
+    });
+    assert.equal(path, "/promote/status/");
+    if (hash === "#invalid") assert.equal(fields.lookup.onclick, undefined);
+    window.dispatchEvent(new Event("pagehide"));
+    fields.lookup.onclick?.({ isTrusted: true });
+    assert.equal(calls, 0);
+  }
+});
+
 test("leaving status removes details and ignores delayed success or failure on restoration", async () => {
   for (const timing of ["loaded", "delayed", "failed"]) {
     const fields = { detail: { hidden: true, replaceChildren() { this.cleared = true; } }, notice: {} };
     const window = new EventTarget();
+    let calls = 0;
     const pending = Promise.withResolvers();
     const context = {
       window, get: (id) => fields[id] ??= {}, states: { live: "게시 중" },
       location: { hash: "#" + "a".repeat(64), pathname: "/promote/status/" }, history: { replaceState() {} },
-      api: async () => ({ json: () => pending.promise }),
+      api: async () => { calls++; return { json: () => pending.promise }; },
     };
     require("node:vm").runInNewContext(pageScript("status"), context);
+    assert.equal(calls, 0);
+    fields.lookup.onclick({ isTrusted: false });
+    assert.equal(calls, 0);
+    fields.lookup.onclick({ isTrusted: true });
+    fields.lookup.onclick({ isTrusted: true });
+    assert.equal(calls, 1);
     const entry = { state: "live", receipt: "receipt", start: today(), end: today(2) };
     if (timing === "loaded") {
       pending.resolve(entry);
@@ -1556,6 +1593,7 @@ test("ended approval does not imply display", async () => {
     api: async () => ({ json: () => ({ state: "ended", start: today(-2), end: today(-1) }) }),
   };
   require("node:vm").runInNewContext(pageScript("status"), context);
+  fields.lookup.onclick({ isTrusted: true });
   await new Promise(setImmediate);
   assert.match(fields.description.textContent, /승인 기간/);
   assert.doesNotMatch(fields.description.textContent, /게시 기간/);

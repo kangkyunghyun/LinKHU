@@ -1,22 +1,18 @@
-import { lstatSync, readFileSync } from "node:fs";
-import { createServer } from "node:https";
-import { isIP } from "node:net";
-import { createApp, listener, openStore } from "./direct.mjs";
+import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { createApp, internalAddress, listener, openStore } from "./direct.mjs";
 
 // Replace only in a separately reviewed release. Configuration alone cannot enable mail or intake.
 const approvedNotice = null;
 
 async function serve(store, config) {
-  if (!isIP(config.BIND_IP) || process.getuid() === 0 || process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0") {
-    throw Error("Unsafe listener");
-  }
+  const port = Number(config.INTERNAL_PORT);
+  if (!internalAddress(config.BIND_IP) || config.BIND_IP === config.TRAEFIK_IP
+    || !internalAddress(config.TRAEFIK_IP) || !Number.isInteger(port) || port < 1024 || port > 65535
+    || process.getuid() === 0 || process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0") throw Error("Unsafe listener");
   const app = await createApp(store, config, approvedNotice);
-  const key = lstatSync(config.TLS_KEY);
-  if (!key.isFile() || key.uid !== process.getuid() || (key.mode & 0o077)) throw Error("Private key required");
-  const server = createServer({
-    key: readFileSync(config.TLS_KEY), cert: readFileSync(config.TLS_CERT), minVersion: "TLSv1.2",
-    requestTimeout: 30000, headersTimeout: 10000, maxHeaderSize: 16384,
-  }, listener(app));
+  const handle = listener(app, config.TRAEFIK_IP);
+  const server = createServer({ requestTimeout: 30000, headersTimeout: 10000, maxHeaderSize: 16384 }, handle);
   server.maxConnections = 32;
   server.setTimeout(30000);
   let stopping = false;
@@ -26,12 +22,19 @@ async function serve(store, config) {
     stopping = true;
     clearInterval(timer);
     process.exitCode = code;
-    server.close(() => store.db.close());
+    // A disconnected socket may still own an in-flight provider request.
+    const deadline = setTimeout(() => process.exit(1), 45000);
+    const drained = handle.drain();
+    server.close(async () => {
+      await drained;
+      store.db.close();
+      clearTimeout(deadline);
+    });
   }
   process.once("SIGTERM", () => stop(0));
   process.once("SIGINT", () => stop(0));
   server.on("error", () => stop(1));
-  server.listen(Number(app.origin.port || 443), config.BIND_IP);
+  server.listen(port, config.BIND_IP);
 }
 
 async function run() {

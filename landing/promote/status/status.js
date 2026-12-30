@@ -1,17 +1,19 @@
 import { states, get, api } from "../review.js";
 
+let token = location.hash.slice(1);
+history.replaceState(null, "", location.pathname);
+const lookup = get("lookup");
 let active = true;
 window.addEventListener("pagehide", () => {
   active = false;
+  token = "";
+  lookup.hidden = true;
   get("detail").hidden = true;
   get("detail").replaceChildren();
   get("notice").textContent = "신청 상태를 보려면 안내 메일의 링크를 다시 열어 주세요.";
 });
 
-async function show() {
-  const token = location.hash.slice(1);
-  history.replaceState(null, "", location.pathname);
-  if (!/^[a-f0-9]{64}$/.test(token)) throw 404;
+async function show(token) {
   get("notice").textContent = "신청 상태를 불러오고 있어요.";
   const entry = await (await api("status", token)).json();
   if (!active) return;
@@ -30,9 +32,22 @@ async function show() {
   get("notice").textContent = "";
 }
 
-show().catch((error) => {
+function failed(error) {
   if (!active) return;
   get("notice").textContent = error === 404
     ? "링크가 만료되었거나 올바르지 않아요. 안내 메일의 링크를 다시 열어 주세요."
     : "상태를 불러오지 못했어요. 잠시 뒤 안내 메일의 링크를 다시 열어 주세요.";
-});
+}
+if (/^[a-f0-9]{64}$/.test(token)) {
+  lookup.hidden = false;
+  lookup.onclick = event => {
+    if (!event.isTrusted || !active || !token) return;
+    lookup.hidden = true;
+    const value = token;
+    token = "";
+    show(value).catch(failed);
+  };
+} else {
+  token = "";
+  failed(404);
+}

@@ -1,6 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { isIP } from "node:net";
+import { isIP, isIPv4 } from "node:net";
 import { Readable } from "node:stream";
 import promotions, { mailEnabled } from "../workers/promotions.mjs";
 export { openStore } from "./store.mjs";
@@ -53,9 +53,27 @@ function limiter() {
   };
 }
 
+// Pin one IPv4 ingress pod. Never infer trust from a subnet or a request header.
+export function internalAddress(ip) {
+  return isIPv4(ip) && /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2[0-9]|3[01])\.)/.test(ip);
+}
+
+function clientAddress(ip) {
+  if (!isIP(ip) || ip.includes("%")) return;
+  if (isIPv4(ip)) {
+    if (internalAddress(ip) || /^(?:0|127|169\.254)\./.test(ip)) return;
+    return ip;
+  }
+  const address = new URL("http://[" + ip + "]").hostname.slice(1, -1);
+  // Reject mapped addresses, local IPv6 and ambiguous client identities.
+  if (/^(?::|f[cd]|fe[89ab]|ff)/.test(address)) return;
+  return address;
+}
+
 export async function createApp(store, config, notice = null) {
   const origin = new URL(config.ORIGIN);
-  if (origin.protocol !== "https:" || origin.origin !== config.ORIGIN || !isIP(config.ADMIN_IP)
+  const adminIP = clientAddress(config.ADMIN_IP);
+  if (origin.protocol !== "https:" || origin.origin !== config.ORIGIN || origin.port || !adminIP
     || !/^[a-f0-9]{64}$/.test(config.ADMIN_TOKEN)) throw Error("Invalid origin or administrator");
   const env = {
     DB: store.DB, APPLICATIONS: store.APPLICATIONS, RATE_LIMITER: limiter(), timingSafeEqual,
@@ -74,7 +92,7 @@ export async function createApp(store, config, notice = null) {
       const path = url.pathname;
       if (!isIP(peer) || url.origin !== origin.origin) return empty(403);
       if (url.search || url.hash) return empty(404);
-      if ((path.startsWith("/admin") || path.startsWith("/promote/admin/")) && peer !== config.ADMIN_IP) return empty(403);
+      if ((path.startsWith("/admin") || path.startsWith("/promote/admin/")) && peer !== adminIP) return empty(403);
       const file = files.get(path);
       if (file && request.method === "GET") return new Response(file.content, { headers: { ...headers, "Content-Type": file.type } });
       if (!["/intake", "/applications", "/status", "/admin"].includes(path) && !path.startsWith("/admin/")) return empty(404);
@@ -100,11 +118,38 @@ export async function createApp(store, config, notice = null) {
   };
 }
 
-export function listener(app) {
-  return async (req, res) => {
+export function listener(app, proxy) {
+  if (!internalAddress(proxy)) throw Error("Dedicated ingress required");
+  const pending = new Set();
+  let stopping = false;
+  function handle(req, res) {
+    if (stopping) return res.writeHead(503, headers).end();
+    const work = respond(req, res);
+    pending.add(work);
+    work.finally(() => pending.delete(work));
+  }
+  handle.drain = () => {
+    stopping = true;
+    return Promise.allSettled(pending);
+  };
+  return handle;
+
+  async function respond(req, res) {
     try {
-      if (req.headers.host !== app.origin.host || !/^\/(?!\/)[a-z0-9./-]*$/.test(req.url)
+      const h = req.headers;
+      if (h.host !== app.origin.host || req.headersDistinct.host.length !== 1
+        || !/^\/[a-z0-9.-]+(?:\/[a-z0-9.-]+)*\/?$/.test(req.url) || req.url.includes("/.")
         || !["GET", "POST"].includes(req.method)) return res.writeHead(400, headers).end();
+      // Traefik must remove client-supplied forwarding headers and preserve Host.
+      if (req.socket.remoteAddress !== proxy || h["x-forwarded-proto"] !== "https"
+        || h["x-forwarded-host"] !== app.origin.host || h.forwarded !== undefined
+        || (h["x-forwarded-port"] !== undefined && h["x-forwarded-port"] !== "443")) {
+        return res.writeHead(403, headers).end();
+      }
+      const peer = clientAddress(h["x-forwarded-for"]);
+      if (!peer || (h["x-real-ip"] !== undefined && clientAddress(h["x-real-ip"]) !== peer)) {
+        return res.writeHead(403, headers).end();
+      }
       if (Number(req.headers["content-length"]) > 2 * 1024 * 1024 + 32768) return res.writeHead(413, headers).end();
       const allowed = new Headers();
       for (const name of ["origin", "sec-fetch-site", "x-linkhu", "authorization", "content-type", "content-length"]) {
@@ -114,7 +159,7 @@ export function listener(app) {
         method: req.method, headers: allowed,
         body: req.method === "POST" ? Readable.toWeb(req) : undefined, duplex: "half",
       });
-      const response = await app.handle(request, req.socket.remoteAddress);
+      const response = await app.handle(request, peer);
       const body = Buffer.from(await response.arrayBuffer());
       res.writeHead(response.status, Object.fromEntries(response.headers)).end(body);
     } catch {
@@ -123,5 +168,5 @@ export function listener(app) {
     } finally {
       req.resume();
     }
-  };
+  }
 }

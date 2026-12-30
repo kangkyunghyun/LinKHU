@@ -25,7 +25,7 @@ async function fixture(t, approved = notice, enabled = true) {
   const { openStore, createApp } = await import("../server/direct.mjs");
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "direct-")));
   const mail = [];
-  const config = { ORIGIN: origin, ADMIN_IP: "127.0.0.1", ADMIN_TOKEN: randomBytes(32).toString("hex"),
+  const config = { ORIGIN: origin, ADMIN_IP: "192.0.2.5", ADMIN_TOKEN: randomBytes(32).toString("hex"),
     PROMOTIONS_ENABLED: String(enabled), PROMOTIONS_POLICY_DATE: date, MAIL_FROM: "sender@example.org",
     RESEND_API_KEY: randomBytes(32).toString("hex") };
   t.mock.method(globalThis, "fetch", async (url, options) => {
@@ -276,21 +276,25 @@ test("configuration cannot replace the reviewed origin and effective date", asyn
   await assert.rejects(createApp(f.store, { ...f.config, ADMIN_TOKEN: "" }, notice));
 });
 
-test("the HTTP adapter accepts browser multipart without trusting a forwarded address or host", async t => {
+test("only the pinned ingress may supply HTTPS, host and one client IP for multipart and review", async t => {
   const { listener } = await import("../server/direct.mjs");
   const { createServer } = require("node:http");
   const { Duplex } = require("node:stream");
   const { once } = require("node:events");
   const f = await fixture(t);
-  const server = createServer(listener(f.app));
+  const proxy = "10.42.0.2";
+  for (const invalid of [undefined, "", "0.0.0.0", "10.0.0.0/8", "127.0.0.1", "192.0.2.1"]) {
+    assert.throws(() => listener(f.app, invalid));
+  }
+  const server = createServer(listener(f.app, proxy));
   // Feed the real HTTP parser without opening a port or requiring a certificate.
-  async function request(line, headers, bytes = Buffer.alloc(0)) {
+  async function request(line, headers, bytes = Buffer.alloc(0), peer = proxy) {
     const chunks = [];
     const socket = new Duplex({
       read() {},
       write(data, encoding, done) { chunks.push(Buffer.from(data)); done(); },
     });
-    socket.remoteAddress = "192.0.2.3";
+    socket.remoteAddress = peer;
     const finished = once(socket, "finish");
     server.emit("connection", socket);
     socket.push(Buffer.from(line + " HTTP/1.1\r\nConnection: close\r\n" + headers + "\r\n\r\n"));
@@ -300,12 +304,128 @@ test("the HTTP adapter accepts browser multipart without trusting a forwarded ad
     return Buffer.concat(chunks).toString();
   }
   const host = "Host: intake.example.org";
+  const forward = (ip) => [host, "X-Forwarded-Host: intake.example.org", "X-Forwarded-Proto: https",
+    "X-Forwarded-For: " + ip].join("\r\n");
+  const get = (ip) => forward(ip) + "\r\nOrigin: " + formOrigin;
+  const visitor = "192.0.2.8";
   assert.match(await request("GET /intake", "Host: other.example.org"), /^HTTP\/1.1 400/);
-  assert.match(await request("GET /promote/admin/", host + "\r\nX-Forwarded-For: 127.0.0.1"), /^HTTP\/1.1 403/);
+  assert.match(await request("GET /intake", get(visitor), undefined, visitor), /^HTTP\/1.1 403/);
+  for (const invalid of [host, forward(visitor).replace("https", "http"), forward(visitor + ", " + proxy),
+    forward(proxy), forward("10.0.1.1"), forward("::ffff:192.0.2.8"),
+    forward(visitor) + "\r\nX-Real-IP: 192.0.2.9", forward(visitor) + "\r\nX-Forwarded-Port: 80",
+    forward(visitor).replace("Forwarded-Host: intake", "Forwarded-Host: other"),
+    forward(visitor) + "\r\nX-Forwarded-For: " + f.config.ADMIN_IP]) {
+    assert.match(await request("GET /intake", invalid + "\r\nOrigin: " + formOrigin), /^HTTP\/1.1 403/);
+  }
+  assert.match(await request("GET /promote/../intake", get(visitor)), /^HTTP\/1.1 400/);
+  for (let i = 0; i < 6; i++) {
+    assert.match(await request("GET /intake", get("198.51.100." + (i + 1))), /^HTTP\/1.1 200/);
+    assert.match(await request("GET /intake", get(visitor)), i < 5 ? /^HTTP\/1.1 200/ : /^HTTP\/1.1 429/);
+  }
+  const auth = "\r\nX-LinKHU: 1\r\nAuthorization: Bearer " + f.config.ADMIN_TOKEN;
+  assert.match(await request("GET /admin", forward(f.config.ADMIN_IP) + "\r\nX-LinKHU: 1"), /^HTTP\/1.1 401/);
+  assert.match(await request("GET /admin", forward(visitor) + auth), /^HTTP\/1.1 403/);
+  assert.match(await request("GET /admin", forward(f.config.ADMIN_IP) + auth), /^HTTP\/1.1 200/);
   const body = new Response(application(await f.generation()));
   const bytes = Buffer.from(await body.arrayBuffer());
-  const response = await request("POST /applications", [host, "Origin: " + formOrigin,
+  const response = await request("POST /applications", [forward(visitor), "Origin: " + formOrigin,
     "Content-Type: " + body.headers.get("Content-Type"), "Content-Length: " + bytes.length].join("\r\n"), bytes);
   assert.match(response, /^HTTP\/1.1 201/);
   assert.equal(f.mail.length, 1);
+});
+
+for (const missing of ["received", "rejected", "approved", "withdrawn"]) {
+  test("restoration blocks a missing " + missing + " notification", async t => {
+    const { openStore } = await import("../server/direct.mjs");
+    const f = await fixture(t);
+    await f.call("/applications", application(await f.generation()));
+    const { db } = f.store;
+    if (missing === "rejected") db.exec("UPDATE applications SET state='rejected'");
+    if (["approved", "withdrawn"].includes(missing)) {
+      db.exec("UPDATE applications SET state='approved'; UPDATE applications SET state='withdrawn'");
+    }
+    db.prepare("DELETE FROM notifications WHERE event=?").run(missing);
+    db.close();
+    f.store = null;
+    assert.throws(() => openStore(f.dir), /Invalid promotion/);
+    assert.equal(f.mail.length, 1);
+  });
+}
+
+test("erased application and original markers leave the current SQLite file", async t => {
+  const f = await fixture(t);
+  const marker = "unique-synthetic-marker";
+  const original = Buffer.concat([png.subarray(0, 33), chunk("tEXt", Buffer.from(marker)), png.subarray(33)]);
+  await f.call("/applications", application(await f.generation(), {
+    description: "unique-synthetic-description", image: new Blob([original], { type: "image/png" }),
+  }));
+  const { db } = f.store;
+  const { id, received } = db.prepare("SELECT id, received FROM applications").get();
+  const file = () => fs.readFileSync(path.join(f.dir, "intake.sqlite"));
+  const markers = [marker, "unique-synthetic-description", id];
+  assert.ok(markers.every(value => file().includes(value)));
+  assert.equal(f.store.restrict(id, received, "stopped"), 1);
+  assert.equal(f.store.erase(id, received), 1);
+  await f.start(false);
+  assert.deepEqual(fs.readdirSync(f.dir), ["intake.sqlite"]);
+  assert.ok(markers.every(value => !file().includes(value)));
+});
+
+for (const accepted of [true, false]) {
+  test("disconnect before shutdown settles " + (accepted ? "acceptance" : "uncertainty"), async t => {
+    const { listener } = await import("../server/direct.mjs");
+    const { createServer } = require("node:http");
+    const { Duplex } = require("node:stream");
+    const { once } = require("node:events");
+    const f = await fixture(t);
+    const proxy = "10.42.0.2";
+    const handle = listener(f.app, proxy);
+    const server = createServer(handle);
+    const started = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    globalThis.fetch.mock.mockImplementation(() => { started.resolve(); return finish.promise; });
+    const body = new Response(application(await f.generation()));
+    const bytes = Buffer.from(await body.arrayBuffer());
+    const socket = new Duplex({ read() {}, write(data, encoding, done) { done(); } });
+    socket.remoteAddress = proxy;
+    server.emit("connection", socket);
+    socket.push(Buffer.from(["POST /applications HTTP/1.1", "Host: intake.example.org", "Origin: " + formOrigin,
+      "X-Forwarded-Host: intake.example.org", "X-Forwarded-Proto: https", "X-Forwarded-For: 192.0.2.6",
+      "Content-Type: " + body.headers.get("content-type"), "Content-Length: " + bytes.length, "", ""].join("\r\n")));
+    socket.push(bytes);
+    await started.promise;
+    socket.destroy();
+    await once(socket, "close");
+    const drained = handle.drain();
+    const stopped = new Promise(resolve => server.close(async () => {
+      await drained;
+      f.store.db.close();
+      f.store = null;
+      resolve();
+    }));
+    await new Promise(setImmediate);
+    if (accepted) finish.resolve(Response.json({ id: "mock" }));
+    else finish.reject(Error("unconfirmed"));
+    await stopped;
+    await f.start(false);
+    assert.equal(f.store.db.prepare("SELECT state FROM notifications").get().state, accepted ? "accepted" : "unknown");
+    assert.equal((await f.call("/applications", application(await f.generation()))).status, 200);
+    assert.equal(globalThis.fetch.mock.callCount(), 1);
+  });
+}
+
+test("a shared fixed window drops IP counts for failed lookups and intake checks", async t => {
+  const f = await fixture(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (let i = 0; i < 5; i++) {
+    assert.equal((await f.call("/status", "invalid")).status, 404);
+    assert.equal((await f.call("/intake")).status, 200);
+  }
+  t.mock.timers.tick(59999);
+  assert.equal((await f.call("/status", "invalid")).status, 429);
+  assert.equal((await f.call("/intake")).status, 429);
+  t.mock.timers.tick(1);
+  assert.equal((await f.call("/status", "invalid")).status, 404);
+  assert.equal((await f.call("/intake")).status, 200);
+  assert.equal(f.mail.length, 0);
 });

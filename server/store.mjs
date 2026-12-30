@@ -28,10 +28,22 @@ function verify(db) {
   const expected = new DatabaseSync(":memory:");
   try {
     expected.exec(schema);
-    if (definitions(db) !== definitions(expected)
+    if (db.prepare("PRAGMA secure_delete").get().secure_delete !== 1
+      || db.prepare("PRAGMA journal_mode").get().journal_mode !== "delete"
+      || db.prepare("PRAGMA temp_store").get().temp_store !== 2
+      || definitions(db) !== definitions(expected)
       || db.prepare("PRAGMA foreign_key_check").get()
       || db.prepare("PRAGMA quick_check").get().quick_check !== "ok"
       || db.prepare("SELECT 1 FROM applications LEFT JOIN originals USING(id) WHERE originals.id IS NULL").get()
+      || db.prepare(`SELECT 1 FROM applications a
+        WHERE NOT EXISTS (SELECT 1 FROM notifications WHERE application=a.id AND event='received')
+          OR (a.state IN ('approved','rejected','withdrawn') AND NOT EXISTS
+            (SELECT 1 FROM notifications WHERE application=a.id AND event=a.state))
+          OR (a.state='withdrawn' AND NOT EXISTS
+            (SELECT 1 FROM notifications WHERE application=a.id AND event='approved'))
+          OR (SELECT count(*) FROM notifications WHERE application=a.id) !=
+            CASE a.state WHEN 'received' THEN 1 WHEN 'reviewing' THEN 1 WHEN 'withdrawn' THEN 3 ELSE 2 END
+        LIMIT 1`).get()
       || !db.prepare("SELECT 1 FROM intake WHERE singleton=1").get()) throw Error("Invalid promotion database");
   } finally {
     expected.close();
