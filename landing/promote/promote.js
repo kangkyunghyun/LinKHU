@@ -7,7 +7,8 @@ const result = document.getElementById("result");
 const submit = form.querySelector("button");
 const preview = form.querySelector(".picture img");
 const error = document.getElementById("image-error");
-const endpoint = "https://linkhu-promotions.nageunelab.workers.dev/applications";
+const intakeOrigin = "";
+const endpoint = intakeOrigin && new URL("/applications", intakeOrigin);
 
 let retryStart;
 let unconfirmed = false;
@@ -103,16 +104,23 @@ form.addEventListener("input", (event) => {
   update();
 });
 
+function sameNotice() {
+  return form.dataset.open === "true" && fields.policy.value === policy
+    && document.getElementById("application-notice")?.innerHTML.trim() === approvedNotice;
+}
+
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!accepting || section.hidden || pending) return;
   update();
-  if (section.disabled || !form.reportValidity()) return;
+  if (section.disabled || !fields.consent.checked || !fields.transfer.checked || !form.reportValidity()) return;
+  if (!sameNotice()) return reconfirm();
   const controller = new AbortController();
   const prior = unconfirmed;
   const request = { controller, stage: "checking", prior };
   pending = request;
   const options = {
+    mode: "cors",
     cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer", redirect: "error",
     signal: controller.signal,
   };
@@ -141,9 +149,7 @@ form.addEventListener("submit", async (event) => {
     if (info.policy !== policy || (generation && generation !== info.generation)) return reconfirm();
     // Disabled controls are excluded from FormData. Recheck before reading the file.
     section.disabled = false;
-    if (section.hidden || form.dataset.open !== "true" || fields.policy.value !== policy
-      || document.getElementById("application-notice").innerHTML.trim() !== approvedNotice
-      || !unchanged.every(matches => matches())) return reconfirm();
+    if (section.hidden || !sameNotice() || !unchanged.every(matches => matches())) return reconfirm();
     if (!form.reportValidity()) return;
     generation = info.generation;
     const body = new FormData(form);
@@ -223,7 +229,8 @@ form.addEventListener("submit", async (event) => {
 const approvedNotice = "";
 function termsMatch(provider) {
   const text = document.getElementById(provider + "-terms")?.textContent.trim();
-  const basis = provider === "cloudflare" ? "접수일" : "발송일";
+  if (provider === "oracle" && !/^이전 국가 일본(?:,|\.)/.test(text)) return false;
+  const basis = provider === "oracle" ? "접수일" : "발송일";
   return /^이전 국가 [가-힣]{2,}(?:, [가-힣]{2,})*\. 보유 기간 (접수일|발송일)부터 30일\.$/.exec(text)?.[1] === basis;
 }
 
@@ -238,8 +245,11 @@ const noticeReady = /^\d{4}-\d{2}-\d{2}$/.test(policy)
   && !/미정|미확정|확인 중|TBD|TODO|추후|⟦|⟧|<td>(?:\s|&nbsp;)*<\/td>/i.test(approvedNotice)
   && consents !== null
   && document.getElementById("application-notice")?.innerHTML.trim() === approvedNotice
-  && termsMatch("cloudflare") && termsMatch("resend");
-const accepting = noticeReady && form.dataset.open === "true" && policy <= fields.start.min;
+  && ["IP", "경로"].every(term => approvedNotice.includes(term))
+  && termsMatch("oracle")
+  && termsMatch("resend");
+const accepting = noticeReady && form.dataset.open === "true" && policy <= fields.start.min
+  && endpoint.protocol === "https:" && endpoint.origin === intakeOrigin;
 document.getElementById("agreements").hidden = !noticeReady;
 if (accepting) {
   consents.hidden = false;
