@@ -3,6 +3,17 @@ import { readFileSync } from "node:fs";
 import { auditSchema, recorder, storage } from "./audit.mjs";
 
 const schema = readFileSync(new URL("../workers/promotions.sql", import.meta.url), "utf8") + `
+CREATE TABLE rights_intake (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  generation TEXT NOT NULL CHECK(length(generation)=32 AND length(CAST(generation AS BLOB))=32 AND generation NOT GLOB '*[^0-9a-f]*')
+) STRICT;
+INSERT INTO rights_intake VALUES(1,lower(hex(randomblob(16))));
+CREATE TABLE rights_requests (
+  id TEXT PRIMARY KEY NOT NULL,
+  record_key TEXT UNIQUE NOT NULL DEFAULT (lower(hex(randomblob(16)))),
+  received INTEGER NOT NULL, kind TEXT NOT NULL, scope TEXT NOT NULL, sections TEXT NOT NULL,
+  email TEXT NOT NULL, version TEXT NOT NULL, consent INTEGER NOT NULL, transfer INTEGER NOT NULL CHECK(transfer=1)
+) STRICT;
 CREATE TABLE originals (
   id TEXT PRIMARY KEY NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
   record_key TEXT UNIQUE NOT NULL DEFAULT (lower(hex(randomblob(16)))) CHECK(length(record_key)=32 AND record_key NOT GLOB '*[^0-9a-f]*'),
@@ -45,6 +56,7 @@ function verify(db) {
           OR (SELECT count(*) FROM notifications WHERE application=a.id) !=
             CASE a.state WHEN 'received' THEN 1 WHEN 'reviewing' THEN 1 WHEN 'withdrawn' THEN 3 ELSE 2 END
         LIMIT 1`).get()
+      || !db.prepare("SELECT 1 FROM rights_intake WHERE singleton=1").get()
       || !db.prepare("SELECT 1 FROM intake WHERE singleton=1").get()) throw Error("Invalid promotion database");
   } finally {
     expected.close();
@@ -171,6 +183,51 @@ export function openStore(dir, initialize = false, config = {}) {
         throw error;
       }
     },
+    rightsGeneration() {
+      const { generation } = db.prepare("SELECT generation FROM rights_intake WHERE singleton=1").get();
+      if (!/^[a-f0-9]{32}$/.test(generation)) throw Error("Invalid generation");
+      return generation;
+    },
+    receiveRights({ id, generation, kind, scope, sections, email, version, consent }) {
+      audit.ensureReady();
+      return transaction(db, () => {
+        if (generation !== this.rightsGeneration()) return false;
+        const values = [id, kind, scope, sections.join(", "), email, version, Number(consent)];
+        const inserted = db.prepare(`INSERT INTO rights_requests
+          (id,kind,scope,sections,email,version,consent,received,transfer)
+          VALUES (?,?,?,?,?,?,?,?,1) ON CONFLICT(id) DO NOTHING`).run(...values, Date.now());
+        return inserted.changes === 1 || !!db.prepare(`SELECT 1 FROM rights_requests
+          WHERE id=? AND kind=? AND scope=? AND sections=? AND email=? AND version=? AND consent=?`).get(...values);
+      });
+    },
+    manageRights(peer, action, key) {
+      const record = audit.begin(action === "list" ? "rights-list" : "rights-erase", peer);
+      try {
+        return transaction(db, () => {
+          if (action === "list") {
+            const after = key ? db.prepare("SELECT rowid FROM rights_requests WHERE record_key=?").get(key)?.rowid : 0;
+            if (after === undefined) {
+              record("409");
+              return new Response(null, { status: 409 });
+            }
+            const rows = db.prepare(`SELECT record_key,received,kind,scope,sections,email FROM rights_requests
+              WHERE rowid>? ORDER BY rowid LIMIT 20`).all(after);
+            record("200", rows.map(row => row.record_key));
+            return Response.json(rows);
+          }
+          const removed = db.prepare("DELETE FROM rights_requests WHERE record_key=?").run(key).changes;
+          if (removed && db.prepare("UPDATE rights_intake SET generation=lower(hex(randomblob(16))) WHERE singleton=1").run().changes !== 1) {
+            throw Error("Missing generation");
+          }
+          const status = removed ? 204 : 404;
+          record(String(status), removed ? [key] : []);
+          return new Response(null, { status });
+        });
+      } catch (error) {
+        record("error");
+        throw error;
+      }
+    },
     removeExpired(sql, ...args) {
       audit.ensureReady();
       return transaction(db, () => {
@@ -201,8 +258,8 @@ export function openStore(dir, initialize = false, config = {}) {
           WHERE id=? AND expires>? AND restriction!='stopped'`).get(id, Date.now())?.image;
       },
     },
-    invalidInput(task) {
-      audit.begin(task)("invalid");
+    invalidInput(task, peer) {
+      audit.begin(task, peer)("invalid");
     },
     // Offline, single-case operations only. No network route or automatic release.
     restrict(id, received, next) {

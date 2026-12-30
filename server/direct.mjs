@@ -4,6 +4,8 @@ import { isIP, isIPv4 } from "node:net";
 import { Readable } from "node:stream";
 import { finished } from "node:stream/promises";
 import promotions, { mailEnabled } from "../workers/promotions.mjs";
+import { approvedRights } from "../landing/promote/rights/policy.mjs";
+import { manageRights, rights } from "./rights.mjs";
 export { openStore } from "./store.mjs";
 
 const formOrigin = "https://linkhu.nageunelab.com";
@@ -71,7 +73,7 @@ function clientAddress(ip) {
   return address;
 }
 
-export async function createApp(store, config, notice = null) {
+export async function createApp(store, config, notice = null, rightsPolicy = approvedRights) {
   const origin = new URL(config.ORIGIN);
   const adminIP = clientAddress(config.ADMIN_IP);
   if (origin.protocol !== "https:" || origin.origin !== config.ORIGIN || origin.port || !adminIP
@@ -86,11 +88,15 @@ export async function createApp(store, config, notice = null) {
     PROMOTIONS_ENABLED: config.PROMOTIONS_ENABLED, RESEND_API_KEY: config.RESEND_API_KEY, MAIL_FROM: config.MAIL_FROM,
   };
   if (!mailEnabled(env)) env.PROMOTIONS_ENABLED = "false";
+  const rightsLimit = limiter();
+  let rightsStopped = false;
+  const rightsOpen = () => !rightsStopped && config.RIGHTS_ENABLED === "true";
   const files = pages();
   const expire = () => promotions.scheduled(null, env);
   await expire();
   return {
     origin, expire,
+    stopRights() { rightsStopped = true; },
     async handle(request, peer, refused = 0) {
       const url = new URL(request.url);
       const path = url.pathname;
@@ -107,12 +113,13 @@ export async function createApp(store, config, notice = null) {
       if ((path.startsWith("/admin") || path.startsWith("/promote/admin/")) && peer !== adminIP) return denied();
       const file = files.get(path);
       if (file && request.method === "GET") return new Response(file.content, { headers: { ...headers, "Content-Type": file.type } });
-      if (!["/intake", "/applications", "/status", "/admin"].includes(path) && !path.startsWith("/admin/")) return empty(404);
+      if (!["/intake", "/applications", "/status", "/rights", "/admin"].includes(path) && !path.startsWith("/admin/")) return empty(404);
       const source = request.headers.get("Origin");
       const site = request.headers.get("Sec-Fetch-Site");
-      const fromSite = path === "/intake" || path === "/applications" || path === "/status";
+      const fromSite = path === "/rights" || path === "/intake" || path === "/applications" || path === "/status";
       if (fromSite) {
-        if (source !== formOrigin || request.method !== (path === "/intake" ? "GET" : "POST")) return empty(403);
+        const methods = path === "/rights" ? ["GET", "POST"] : [path === "/intake" ? "GET" : "POST"];
+        if (source !== formOrigin || !methods.includes(request.method)) return empty(403);
       } else {
         // Same-origin GET can omit Origin. A no-referrer POST can send the literal "null".
         if (request.headers.get("X-LinKHU") !== "1" || !["GET", "POST"].includes(request.method)
@@ -125,7 +132,11 @@ export async function createApp(store, config, notice = null) {
       let result;
       try {
         store.ensureReady();
-        result = fromSite && refused ? empty(refused) : await promotions.fetch(request, { ...env, peer, operator });
+        if (fromSite && refused) result = empty(refused);
+        else if (path === "/rights") {
+          result = await rights(request, store, peer, rightsLimit, rightsPolicy, origin.origin, rightsOpen);
+        } else if (path.startsWith("/admin/rights")) result = await manageRights(request, path, env, store, peer, refused);
+        else result = await promotions.fetch(request, { ...env, peer, operator });
         store.ensureReady();
       } catch {
         result = empty(503);
@@ -151,6 +162,7 @@ export function listener(app, proxy) {
   }
   handle.drain = () => {
     stopping = true;
+    app.stopRights?.();
     return Promise.allSettled(pending);
   };
   return handle;

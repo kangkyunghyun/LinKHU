@@ -7,6 +7,9 @@ const mailStates = {
 const date = (ms = Date.now()) => new Date(ms + 9 * 3600000).toISOString().slice(0, 10);
 const notice = get("notice");
 const desk = get("desk");
+const queue = get("rights-queue");
+const rightsLogin = get("rights-login");
+if (rightsLogin) rightsLogin.hidden = rightsLogin.disabled = true;
 const login = get("login");
 const filter = get("filter");
 const original = get("original");
@@ -39,6 +42,7 @@ function logout() {
   entries = [];
   clearDetail();
   get("list").replaceChildren();
+  queue?.replaceChildren();
   get("count").textContent = notice.textContent = "";
   filter.value = "";
   desk.hidden = get("logout").hidden = true;
@@ -47,7 +51,7 @@ function logout() {
   get("token").focus();
 }
 
-function run(work) {
+function run(work, rights = false) {
   if (busy) return;
   busy = desk.inert = login.inert = true;
   const current = session;
@@ -82,7 +86,10 @@ function run(work) {
       404: "신청을 찾을 수 없어요. 목록을 새로고침해 주세요.",
       502: "발송 요청 수락을 확인하지 못했어요. 신청을 다시 선택해 발송 이력과 발송사 기록을 대조해 주세요.",
     };
-    if (retryAccepted) {
+    if (rights) {
+      notice.textContent = (error === 401 ? "다시 로그인해 주세요. " : "")
+        + "처리 여부를 확인하지 못했어요. 한 탭에서 개인정보 요청을 처음부터 다시 확인해 주세요.";
+    } else if (retryAccepted) {
       const next = error === 401 ? "다시 로그인한 뒤 신청을 선택해" : "신청을 다시 선택해";
       notice.textContent = `발송 요청은 수락됐지만 이력을 불러오지 못했어요. 다시 발송하지 말고 ${next} 발송 이력과 발송사 기록을 대조해 주세요.`;
     } else {
@@ -94,8 +101,46 @@ function run(work) {
   }).finally(() => {
     if (current !== session) return;
     busy = desk.inert = login.inert = false;
-    if (!notice.textContent) (selected ? get("title") : filter).focus();
+    if (!notice.textContent) (rights ? queue : selected ? get("title") : filter).focus();
   });
+}
+
+function showRights(after, key) {
+  run(async (request, check) => {
+    queue.replaceChildren();
+    if (key) await request("/rights", key);
+    const rows = after ? await request("/rights/next", after) : await request("/rights/0");
+    check();
+    login.hidden = true;
+    desk.hidden = get("logout").hidden = false;
+    const summary = document.createElement("p");
+    summary.textContent = rows.length ? "한 탭에서만 처리하고 목록이 바뀌면 처음부터 확인하세요. 오발송은 즉시 확인하세요. 통상 10일 내 안내하며 정지·철회 불가 사유는 지체 없이 알리세요."
+      : after ? "다음 요청이 없어요. 처음부터 다시 확인해 주세요." : "남은 요청이 없어요.";
+    queue.append(summary);
+    for (const [index, row] of rows.entries()) {
+      const item = document.createElement("p");
+      const time = new Date(row.received + 9 * 3600000).toISOString().slice(0, 23).replace("T", " ");
+      const label = time + " (한국 시각) · 이 목록 " + (index + 1) + "번 · " + row.record_key.slice(0, 8);
+      item.textContent = label + " 접수 · " + date(row.received + 9 * 86400000) + "까지 안내 점검 · " + row.kind + " · " + row.scope
+        + (row.sections ? " · " + row.sections : "") + " · " + row.email;
+      const button = document.createElement("button");
+      button.textContent = "처리 완료 후 파기";
+      button.setAttribute("aria-label", label + " 처리 완료 후 파기");
+      button.onclick = () => {
+        if (confirm(label + "\n본인·대리권과 회신 경로를 확인하고 필요한 조치와 안내를 마쳤나요? 이 요청과 회신 주소를 파기합니다.")) {
+          showRights(null, row.record_key);
+        }
+      };
+      item.append(button);
+      queue.append(item);
+    }
+    if (rows.length === 20) {
+      const next = document.createElement("button");
+      next.textContent = "다음 요청 보기";
+      next.onclick = () => showRights(rows.at(-1).record_key);
+      queue.append(next);
+    }
+  }, true);
 }
 
 function renderList() {
@@ -237,9 +282,16 @@ window.addEventListener("pagehide", logout);
 login.onsubmit = (event) => {
   event.preventDefault();
   if (busy) return;
+  const rights = event.submitter?.id === "rights-login";
+  if (rights && (!queue || !rightsLogin || rightsLogin.hidden || rightsLogin.disabled)) return;
   session = { token: get("token").value };
   login.reset();
-  run(refresh);
+  if (get("rights-desk") && get("applications")) {
+    get("rights-desk").hidden = !rights;
+    get("applications").hidden = !!rights;
+  }
+  if (rights) showRights();
+  else run(refresh);
 };
 get("review").onclick = () => change("review");
 get("withdraw").onclick = () => {
@@ -268,3 +320,11 @@ reject.onsubmit = (event) => {
     change("reject", reason.value.trim());
   }
 };
+
+// Reveal the alternate submitter only after the matching desk and handlers are ready.
+if (rightsLogin && queue && document.documentElement.hasAttribute("data-direct")
+  && get("rights-desk") && get("applications") && get("rights-list")) {
+  get("rights-list").onclick = () => showRights();
+  rightsLogin.type = "submit";
+  rightsLogin.disabled = rightsLogin.hidden = false;
+}

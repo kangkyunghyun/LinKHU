@@ -1191,7 +1191,7 @@ test("last KST date blocks approval after decoding and preserves rejection, futu
   const get = (id) => elements[id] ??= { replaceChildren() {}, append() {} };
   const context = {
     states: {}, get, URL,
-    document: { createElement: () => ({}) }, window: new EventTarget(),
+    document: { documentElement: { hasAttribute: () => true }, createElement: () => ({}) }, window: new EventTarget(),
     confirm() { assert.fail("approval must not be submitted"); },
   };
   require("node:vm").runInNewContext(pageScript("admin"), context);
@@ -3076,8 +3076,12 @@ test("only a string receipt confirms an unchanged submission after a conflict", 
   }
 });
 
-function retryDesk(api, confirmRetry = false) {
+const adminHTML = fs.readFileSync(path.join(__dirname, "../landing/promote/admin/index.html"), "utf8");
+const directHTML = adminHTML.replace('<html lang="ko">', '<html lang="ko" data-direct>');
+
+function retryDesk(api, confirmRetry = false, html = directHTML) {
   let confirmations = 0;
+  let prompt;
   const window = new EventTarget();
   const element = () => ({
     children: [], append(...items) { this.children.push(...items); },
@@ -3087,15 +3091,16 @@ function retryDesk(api, confirmRetry = false) {
     querySelectorAll: () => [], querySelector: () => ({}),
   });
   const fields = {};
-  const get = id => fields[id] ??= element();
+  const get = id => html.includes('id="' + id + '"') ? fields[id] ??= element() : null;
+  const documentElement = { hasAttribute: name => name === "data-direct" && html.includes('<html lang="ko" data-direct>') };
   get("approve").elements = { start: {}, end: {} };
   get("reject").elements = { reason: { setCustomValidity() {} } };
   require("node:vm").runInNewContext(pageScript("admin"), {
-    window, get, api, states: {}, document: { createElement: element },
-    confirm() { confirmations++; return confirmRetry; },
+    window, get, api, states: {}, document: { documentElement, createElement: element },
+    confirm(message) { prompt = message; confirmations++; return confirmRetry; },
   });
   return {
-    get, window, confirmations: () => confirmations,
+    get, window, confirmations: () => confirmations, prompt: () => prompt,
     login: () => get("login").onsubmit({ preventDefault() {} }),
     retry: () => get("mail").children.find(line => line.children.length)?.children[0],
   };
@@ -3268,4 +3273,91 @@ test("two admin screens can claim only the attempt each actually displayed", asy
   assert.deepEqual(posts.at(-1), ["2", 204]);
   assert.equal((await call(route + "/retry/rejected", "3")).status, 409);
   assert.equal(remote.callCount(), before + 3);
+});
+
+test("rights desk reads only requests, confirms disposal and clears the reply address on logout", async () => {
+  const row = { record_key: "a".repeat(32), kind: "삭제", scope: "전체", email: "reply@example.org",
+    received: Date.parse("2026-02-23T15:00:00Z") };
+  const calls = [];
+  for (const proceed of [false, true]) {
+    calls.length = 0;
+    const desk = retryDesk(async (path, body) => {
+      calls.push([path, body]);
+      return body ? new Response(null, { status: 204 }) : Response.json(calls.length === 1
+        ? [row, { ...row, record_key: "b".repeat(32) }] : []);
+    }, proceed);
+    desk.get("login").onsubmit({ preventDefault() {}, submitter: { id: "rights-login" } });
+    await new Promise(setImmediate);
+    const queue = desk.get("rights-queue");
+    assert.equal(desk.get("applications").hidden, true);
+    assert.equal(queue.focused, true);
+    const label = "2026-02-24 00:00:00.000 (한국 시각) · 이 목록 1번 · aaaaaaaa";
+    assert.ok(queue.children[1].textContent.startsWith(label));
+    assert.match(queue.children[1].textContent, /접수.*2026-03-05까지 안내 점검.*reply@example.org/);
+    assert.match(queue.children[2].textContent, /2번 · bbbbbbbb/);
+    queue.children[1].children[0].onclick();
+    await new Promise(setImmediate);
+    assert.equal(desk.confirmations(), 1);
+    assert.ok(desk.prompt().startsWith(label));
+    for (const value of [row.email, row.record_key, row.kind]) assert.ok(!desk.prompt().includes(value));
+    const list = ["admin/rights/0", undefined];
+    assert.deepEqual(calls, proceed ? [list, ["admin/rights", row.record_key], list] : [list]);
+    if (proceed) assert.equal(queue.children.length, 1);
+    desk.window.dispatchEvent(new Event("pagehide"));
+    assert.equal(queue.children.length, 0);
+  }
+});
+
+test("rights navigation never falls back to the application list or silently skips a stale page", async () => {
+  assert.doesNotMatch(adminHTML, /data-direct/);
+  assert.match(adminHTML, /<button id="rights-login" type="button" [^>]*hidden disabled>/);
+  for (const failure of [false, 409, "lost"]) {
+    const calls = [];
+    const rows = Array.from({ length: 20 }, (_, n) => ({
+      record_key: n.toString(16).padStart(32, "0"), kind: "삭제", scope: "전체", email: "a@example.org", received: 1,
+    }));
+    const desk = retryDesk(async (route, body) => {
+      calls.push([route, body]);
+      if (calls.length === 1) return Response.json(rows);
+      if (failure) throw failure;
+      return Response.json([]);
+    });
+    const button = desk.get("rights-login");
+    assert.equal(button.hidden || button.disabled, false);
+    desk.get("login").onsubmit({ preventDefault() {}, submitter: { id: "rights-login" } });
+    await new Promise(setImmediate);
+    const queue = desk.get("rights-queue");
+    queue.children.at(-1).onclick();
+    await new Promise(setImmediate);
+    assert.deepEqual(calls, [["admin/rights/0", undefined], ["admin/rights/next", rows.at(-1).record_key]]);
+    const message = failure ? desk.get("notice").textContent : queue.children[0].textContent;
+    assert.match(message, /처음부터/);
+    assert.equal(queue.children.length, failure ? 0 : 1);
+  }
+});
+
+test("only the matching direct admin page enables the rights submitter", async () => {
+  for (const html of [adminHTML, directHTML.replace('id="rights-queue"', 'id="queue"'), directHTML]) {
+    const calls = [];
+    const desk = retryDesk(async route => {
+      calls.push(route);
+      return Response.json([]);
+    }, false, html);
+    const button = desk.get("rights-login");
+    const ready = html === directHTML;
+    assert.equal(button.hidden, !ready);
+    assert.equal(button.disabled, !ready);
+    assert.deepEqual(calls, []);
+    desk.get("login").onsubmit({ preventDefault() {}, submitter: { id: "rights-login" } });
+    await new Promise(setImmediate);
+    assert.deepEqual(calls, ready ? ["admin/rights/0"] : []);
+    desk.window.dispatchEvent(new Event("pagehide"));
+    if (html !== adminHTML) {
+      desk.login();
+      await new Promise(setImmediate);
+      assert.equal(calls.at(-1), "admin");
+      assert.equal(calls.length, ready ? 2 : 1);
+      assert.equal(desk.get("filter").focused, true);
+    }
+  }
 });
