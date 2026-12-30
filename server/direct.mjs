@@ -23,7 +23,7 @@ function pages() {
   for (const name of [
     "theme.js", "landing.css", "assets/linkhu-icon.png",
     "promote/promote.css", "promote/review.js", "promote/review.css",
-    "promote/admin/index.html", "promote/admin/admin.js", "promote/status/index.html", "promote/status/status.js",
+    "promote/admin/index.html", "promote/admin/admin.js",
   ]) {
     const ext = name.split(".").pop();
     let content = readFileSync(new URL("../landing/" + name, import.meta.url), ext === "png" ? null : "utf8");
@@ -98,8 +98,8 @@ export async function createApp(store, config, notice = null) {
       if (!["/intake", "/applications", "/status", "/admin"].includes(path) && !path.startsWith("/admin/")) return empty(404);
       const source = request.headers.get("Origin");
       const site = request.headers.get("Sec-Fetch-Site");
-      const intake = path === "/intake" || path === "/applications";
-      if (intake) {
+      const fromSite = path === "/intake" || path === "/applications" || path === "/status";
+      if (fromSite) {
         if (source !== formOrigin || request.method !== (path === "/intake" ? "GET" : "POST")) return empty(403);
       } else {
         // Same-origin GET can omit Origin. A no-referrer POST can send the literal "null".
@@ -111,7 +111,7 @@ export async function createApp(store, config, notice = null) {
       request.headers.set("Origin", origin.origin);
       const result = await promotions.fetch(request, { ...env, peer });
       return new Response(result.body, { status: result.status, headers: {
-        ...headers, ...(intake ? { "Access-Control-Allow-Origin": formOrigin, Vary: "Origin" } : {}),
+        ...headers, ...(fromSite ? { "Access-Control-Allow-Origin": formOrigin, Vary: "Origin" } : {}),
         "Content-Type": result.headers.get("Content-Type") || "application/octet-stream",
       } });
     },

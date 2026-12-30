@@ -69,10 +69,13 @@ test("published data contains only reviewed display fields and local assets", ()
 const origin = "https://linkhu.nageunelab.com";
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAABCAYAAAD5PA/NAAAADElEQVR4AWJiQAMAAAAA//+ooHklAAAABklEQVQDAAAzAAMJRmEdAAAAAElFTkSuQmCC";
 
+const confirmation = "1".repeat(32);
+const proof = token => token + "." + confirmation;
+
 function application(changes = {}) {
   const data = new FormData();
   const values = {
-    generation: testGeneration, title: item.title, category: item.category, url: item.url, description: "소개",
+    generation: testGeneration, confirmation, title: item.title, category: item.category, url: item.url, description: "소개",
     start: today(), end: today(9), email: "a@example.org",
     image: new Blob([Buffer.from(png, "base64")], { type: "image/png" }),
     consent: "yes", transfer: "yes", policy: testPolicy, ...changes,
@@ -309,7 +312,7 @@ function applicationScreen(open, effective, content, source, fetch, check = () =
         super();
         this.set("image", elements.image.files?.[0] ?? new Blob());
       }
-    }, URL, AbortController, Date, setTimeout, clearTimeout,
+    }, URL, crypto, AbortController, Date, setTimeout, clearTimeout,
     fetch: (url, options) => options.method === "POST" ? fetch(url, options) : check(url, options),
   });
   assert.equal(parts.fieldset.disabled, false);
@@ -336,6 +339,7 @@ function rejectWrongLabels(html, policy, source, hostingContact) {
 test("check the published notice on both pages even before intake opens", () => {
   assert.match(formPage, /form-action 'none'/);
   assert.match(formPage, /<fieldset disabled>/);
+  assert.match(formPage, /id="instructions" hidden>.*비공개 확인번호.*결과 준비.*메일 링크/);
   assert.match(formPage, /<button type="submit" disabled>/);
   checkNotice(formPage, privacyPage, formScript);
   rejectWrongLabels(formPage, privacyPage, formScript);
@@ -589,7 +593,7 @@ test("concurrent duplicates, failed storage, disabled intake and daily recipient
   assert.equal(mail.length, 1);
   assert.equal(mail[0].to[0], "a@example.org");
   assert.ok(!mail[0].text.includes("소개"));
-  assert.ok(mail[0].text.includes(receipt.id.slice(0, 12)));
+  assert.ok(!mail[0].text.includes(receipt.id.slice(0, 12)));
   for (const [title, status] of [["two", 201], ["three", 201], ["four", 429]]) {
     const response = await send(application({ title, email: "A@example.org" }), env);
     assert.equal(response.status, status);
@@ -602,11 +606,11 @@ test("concurrent duplicates, failed storage, disabled intake and daily recipient
   assert.equal(db.prepare("SELECT count(*) n FROM applications").get().n, 3);
 });
 
-test("private detail, source and decisions require bearer, email token reveals only its own status", async (t) => {
+test("private detail, source and decisions require bearer, link and code reveal only the matching status", async (t) => {
   const { env, call, mail } = await fixture(t);
   const { id } = await (await send(application(), env)).json();
   const { id: other } = await (await send(application({ email: "b@example.org" }), env)).json();
-  const token = mail[0].text.split("#").pop();
+  const token = mail[0].text.split("#v2.").pop();
   const detail = "admin/" + id;
   for (const path of ["admin", detail, detail + "/image", detail + "/review", detail + "/retry/received"]) {
     for (const auth of [null, id, token]) assert.equal((await call(path, undefined, auth)).status, 401);
@@ -618,7 +622,7 @@ test("private detail, source and decisions require bearer, email token reveals o
   for (const key of [id, id.slice(0, 12), other, token + other]) {
     assert.ok(!(await call("status", key, null)).ok);
   }
-  assert.deepEqual(await (await call("status", token, null)).json(), { state: "received", receipt: id.slice(0, 12) });
+  assert.deepEqual(await (await call("status", proof(token), null)).json(), { state: "received" });
   assert.equal((await call(detail + "/reject", "사유")).status, 409);
   assert.equal((await call(detail + "/approve", approval())).status, 409);
   assert.equal((await call(detail + "/review", "")).status, 204);
@@ -629,10 +633,14 @@ test("private detail, source and decisions require bearer, email token reveals o
   assert.deepEqual(race.map((r) => r.status).sort(), [204, 409]);
   assert.equal(mail.length, 3);
   assert.equal(mail[2].html, undefined);
-  const result = await (await call("status", token, null)).json();
+  const result = await (await call("status", proof(token), null)).json();
   assert.equal(result.state, "rejected");
-  assert.ok(mail[2].text.includes(result.reason));
-  assert.equal((await (await call("status", mail[1].text.split("#").pop(), null)).json()).state, "received");
+  assert.equal(result.reason, "게시 기준을 충족하지 않았어요.");
+  for (const value of [id.slice(0, 12), confirmation, "<script>", "일정", "반려", "충족"]) {
+    assert.ok(!mail[2].subject.includes(value));
+    assert.ok(!mail[2].text.includes(value));
+  }
+  assert.equal((await (await call("status", proof(mail[1].text.split("#v2.").pop()), null)).json()).state, "received");
   delete env.ADMIN_TOKEN;
   assert.equal((await call(detail, undefined, token)).status, 401);
 });
@@ -714,7 +722,7 @@ test("approval validates split PNG data before publishing the exact retained chu
 test("approval serves a public projection to the real popup, withdrawal removes list and image", async (t) => {
   const { call, env, mail } = await fixture(t);
   const { id } = await (await send(application(), env)).json();
-  const token = mail[0].text.split("#").pop();
+  const token = mail[0].text.split("#v2.").pop();
   const path = "admin/" + id;
   const feed = () => call("promotions", undefined, null, null);
   await call(path + "/review", "");
@@ -726,10 +734,10 @@ test("approval serves a public projection to the real popup, withdrawal removes 
   const race = await Promise.all([call(path + "/approve", approval()), call(path + "/approve", approval())]);
   assert.deepEqual(race.map((r) => r.status).sort(), [204, 409]);
   assert.equal(mail.length, 2);
-  assert.ok(mail[1].text.includes(today(29)));
-  assert.match(mail[1].text, /노출은 보장되지/);
+  assert.ok(!mail[1].text.includes(today(29)));
+  assert.doesNotMatch(mail[1].text + mail[1].subject, /승인|노출|철회/);
   assert.deepEqual(await (await feed()).json(), []);
-  assert.equal((await (await call("status", token, null)).json()).state, "approved");
+  assert.equal((await (await call("status", proof(token), null)).json()).state, "approved");
   assert.equal((await (await call(path)).json()).state, "approved");
   env.PUBLIC_FEED_ENABLED = "true";
   const response = await feed();
@@ -745,7 +753,7 @@ test("approval serves a public projection to the real popup, withdrawal removes 
   const bytes = Buffer.from(await (await call(image, undefined, null, null)).arrayBuffer());
   assert.ok(!bytes.includes("private metadata"));
   assert.notEqual(bytes.toString("base64"), png);
-  const status = await (await call("status", token, null)).json();
+  const status = await (await call("status", proof(token), null)).json();
   assert.equal(status.state, "live");
   assert.equal(status.end, today(29));
 
@@ -775,7 +783,7 @@ test("approval serves a public projection to the real popup, withdrawal removes 
   assert.deepEqual(await (await feed()).json(), []);
   assert.equal((await call(image)).status, 404);
   assert.equal((await call(path + "/retry/approved", "")).status, 409);
-  assert.equal((await (await call("status", token, null)).json()).state, "withdrawn");
+  assert.equal((await (await call("status", proof(token), null)).json()).state, "withdrawn");
 });
 
 test("KST reservation, automatic expiry and scheduled cleanup protect every view", async (t) => {
@@ -787,8 +795,8 @@ test("KST reservation, automatic expiry and scheduled cleanup protect every view
   const path = "admin/" + id;
   await call(path + "/review", "");
   assert.equal((await call(path + "/approve", approval(today(1), today(1)))).status, 204);
-  const token = mail[0].text.split("#").pop();
-  const status = () => call("status", token, null).then((r) => r.json());
+  const token = mail[0].text.split("#v2.").pop();
+  const status = () => call("status", proof(token), null).then((r) => r.json());
   const list = () => call("promotions").then((r) => r.json());
   assert.equal((await status()).state, "approved");
   assert.deepEqual(await list(), []);
@@ -799,7 +807,7 @@ test("KST reservation, automatic expiry and scheduled cleanup protect every view
   assert.equal((await status()).state, "ended");
   assert.equal((await call("promotions/" + entry.image)).status, 404);
   Date.now.mock.mockImplementation(() => now + 30 * day);
-  assert.equal((await call("status", token)).status, 404);
+  assert.equal((await call("status", proof(token))).status, 404);
   assert.equal((await call(path)).status, 404);
   assert.equal((await call(path + "/image")).status, 404);
   await worker.scheduled({}, env);
@@ -832,7 +840,7 @@ test("private Pages views do not persist credentials, render user HTML or enable
     assert.match(html, /name="robots" content="noindex/);
     assert.match(html, /form-action 'none'/);
     assert.doesNotMatch(html + script, /googletagmanager|gtag\(|innerHTML|localStorage|sessionStorage|document.cookie/);
-    if (page === "status") assert.match(script, /history\.replaceState[\s\S]*api\("status", token\)/);
+    if (page === "status") assert.match(script, /history\.replaceState[\s\S]*fetch\(new URL\("\/status", statusOrigin\)/);
   }
   const policy = fs.readFileSync(path.join(__dirname, "../landing/privacy/index.html"), "utf8");
   assert.match(policy, /Resend/);
@@ -1198,66 +1206,89 @@ test("last KST date blocks approval after decoding and preserves rejection, futu
   elements.approve.onsubmit({ preventDefault() {} });
 });
 
-function statusDocument(direct) {
-  return { documentElement: { hasAttribute: name => name === "data-direct" && direct } };
+const lookupOrigin = "https://intake.example.org";
+const fragment = "#v2." + "a".repeat(64);
+
+function statusScreen(fetch, open = true, hash = fragment) {
+  const fields = {
+    detail: { hidden: true }, description: {},
+    notice: { textContent: "", focus() { this.focused = true; } }, state: { focus() { this.focused = true; } },
+    lookup: { hidden: true }, verification: { hidden: true }, duration: { hidden: true },
+    code: { value: "", reportValidity() { return /^[a-f0-9]{32}$/.test(this.value); } },
+  };
+  const window = new EventTarget();
+  const location = { hash, pathname: "/promote/status/", get href() { return this.pathname + this.hash; } };
+  let path;
+  const source = pageScript("status");
+  require("node:vm").runInNewContext(open ? source.replace('const statusOrigin = "";', 'const statusOrigin = "' + lookupOrigin + '";') : source, {
+    window, get: id => fields[id] ??= {}, states: { live: "게시 중", ended: "승인 기간 종료" },
+    location, history: { replaceState(_, unused, value) { path = value; location.hash = ""; } },
+    URL, AbortSignal, AbortController, fetch,
+  });
+  assert.equal(path, "/promote/status/");
+  assert.equal(location.hash, "");
+  function navigate(next, pop = true) {
+    location.hash = next;
+    if (pop) window.dispatchEvent(new Event("popstate"));
+    window.onhashchange();
+    assert.equal(location.hash, "");
+  }
+  return { fields, window, navigate };
 }
 
-test("only the direct status page with a valid fragment offers a lookup", async () => {
+test("only an enabled static page with a new link, code and user action can contact the server", async () => {
   const html = fs.readFileSync(path.join(promoteDir, "status/index.html"), "utf8");
-  assert.doesNotMatch(html, /data-direct|일본/);
+  assert.doesNotMatch(html, /data-direct|일본|(?:src|href)="https?:/);
+  assert.match(html, /connect-src 'none'/);
   assert.match(html, /<button id="lookup"[^>]* hidden>/);
+  assert.match(html, /<label id="verification" hidden>/);
   assert.match(html, /<p id="duration" hidden>접수일부터 최대 30일간.*더 일찍 종료/);
-  const notice = html.match(/<p id="notice" role="status"[^>]*>([^<]+)<\/p>/)[1];
-  assert.match(notice, /안내 메일의 전용 링크에서만/);
-  const valid = "#" + "a".repeat(64);
-  for (const direct of [false, true]) {
-    for (const hash of ["", "#invalid", valid]) {
-      const fields = {
-        notice: { textContent: notice }, lookup: { hidden: true }, duration: { hidden: true },
-        detail: { replaceChildren() {} },
-      };
+  assert.match(html, /안내 메일의 전용 링크와.*비공개 확인번호/);
+  for (const open of [false, true]) {
+    for (const hash of ["", "#invalid", "#" + "a".repeat(64), fragment]) {
       const calls = [];
-      let path;
-      const window = new EventTarget();
-      require("node:vm").runInNewContext(pageScript("status"), {
-        window, document: statusDocument(direct), get: id => fields[id] ??= {},
-        location: { hash, pathname: "/promote/status/" },
-        history: { replaceState(a, b, value) { path = value; } },
-        async api(...args) { calls.push(args); throw 404; },
-      });
-      const eligible = direct && hash === valid;
-      assert.equal(path, "/promote/status/");
-      assert.equal(fields.duration.hidden, !direct);
+      const { fields } = statusScreen(async (url, options) => {
+        calls.push({ url, options });
+        return new Response(null, { status: 404 });
+      }, open, hash);
+      const eligible = open && hash === fragment;
       assert.equal(fields.lookup.hidden, !eligible);
+      assert.equal(fields.verification.hidden, !eligible);
       assert.equal(fields.notice.textContent.includes("일본"), eligible);
-      if (!direct) assert.equal(fields.notice.textContent, notice);
-      if (!eligible) assert.equal(fields.lookup.onclick, undefined);
-      assert.deepEqual(calls, []);
-      fields.lookup.onclick?.({ isTrusted: true });
-      fields.lookup.onclick?.({ isTrusted: true });
+      assert.equal(calls.length, 0);
+      if (!eligible) continue;
+      for (const value of ["", "x".repeat(32), confirmation + "0"]) {
+        fields.code.value = value;
+        fields.lookup.onclick({ isTrusted: true });
+      }
+      assert.equal(calls.length, 0);
+      fields.code.value = confirmation;
+      fields.lookup.onclick({ isTrusted: true });
       await new Promise(setImmediate);
-      assert.deepEqual(calls, eligible ? [["status", valid.slice(1)]] : []);
-      if (direct) assert.match(fields.notice.textContent, /만료되었거나 올바르지/);
-      window.dispatchEvent(new Event("pagehide"));
-      fields.lookup.onclick?.({ isTrusted: true });
-      assert.equal(calls.length, Number(eligible));
-      if (!direct) assert.equal(fields.notice.textContent, notice);
+      assert.equal(calls.length, 1);
+      const [{ url, options }] = calls;
+      assert.equal(url.href, lookupOrigin + "/status");
+      assert.equal(options.method, "POST");
+      assert.equal(options.body, proof(fragment.slice(4)));
+      assert.equal(options.mode, "cors");
+      assert.equal(options.credentials, "omit");
+      assert.equal(options.cache, "no-store");
+      assert.equal(options.redirect, "error");
+      assert.equal(options.referrerPolicy, "no-referrer");
+      assert.equal(fields.code.value, "");
+      assert.match(fields.notice.textContent, /확인할 수 없어요/);
     }
   }
 });
 
 test("leaving status removes details and ignores delayed success or failure on restoration", async () => {
   for (const timing of ["before", "loaded", "delayed", "failed"]) {
-    const fields = { detail: { hidden: true, replaceChildren() { this.cleared = true; } }, notice: {} };
-    const window = new EventTarget();
     let calls = 0;
     const pending = Promise.withResolvers();
-    const context = {
-      window, get: (id) => fields[id] ??= {}, states: { live: "게시 중" },
-      document: statusDocument(true), location: { hash: "#" + "a".repeat(64), pathname: "/promote/status/" }, history: { replaceState() {} },
-      api: async () => { calls++; return { json: () => pending.promise }; },
-    };
-    require("node:vm").runInNewContext(pageScript("status"), context);
+    const { fields, window } = statusScreen(async () => {
+      calls++;
+      return { ok: true, json: () => pending.promise };
+    });
     assert.equal(calls, 0);
     if (timing === "before") {
       window.dispatchEvent(new Event("pagehide"));
@@ -1267,34 +1298,129 @@ test("leaving status removes details and ignores delayed success or failure on r
       assert.doesNotMatch(fields.notice.textContent, /일본/);
       continue;
     }
+    fields.code.value = confirmation;
     fields.lookup.onclick({ isTrusted: false });
     assert.equal(calls, 0);
     fields.lookup.onclick({ isTrusted: true });
     fields.lookup.onclick({ isTrusted: true });
     assert.equal(calls, 1);
-    const entry = { state: "live", receipt: "receipt", start: today(), end: today(2) };
+    const entry = { state: "live", start: today(), end: today(2) };
     if (timing === "loaded") {
       pending.resolve(entry);
       await new Promise(setImmediate);
       assert.equal(fields.detail.hidden, false);
+      assert.equal(fields.state.focused, true);
       assert.equal(fields.description.textContent, `게시 기간 ${entry.start} ~ ${entry.end} (한국 시간)`);
     }
     window.dispatchEvent(new Event("pagehide"));
+    window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
     const notice = fields.notice.textContent;
     assert.match(notice, /안내 메일의 링크를 다시 열어/);
     if (timing === "failed") pending.reject(503);
     else pending.resolve(entry);
     await new Promise(setImmediate);
-    assert.equal(fields.detail.cleared, true);
+    assert.equal(fields.state.textContent, "");
+    assert.equal(fields.description.textContent, "");
     assert.equal(fields.detail.hidden, true);
     assert.equal(fields.notice.textContent, notice);
     if (timing !== "loaded") assert.equal(fields.receipt, undefined);
   }
 });
 
+test("switching links clears the first proof and result and ignores a late response", async () => {
+  for (const timing of ["input", "loaded", "delayed", "failed"]) {
+    const calls = [];
+    const first = Promise.withResolvers();
+    const { fields, navigate } = statusScreen(async (_, options) => {
+      calls.push(options);
+      return options.body === proof(fragment.slice(4)) ? first.promise : Response.json({ state: "ended" });
+    });
+    const click = () => fields.lookup.onclick({ isTrusted: true });
+    fields.code.value = confirmation;
+    const previous = timing === "input" ? undefined : click();
+    if (timing === "loaded") {
+      first.resolve(Response.json({ state: "live" }));
+      await previous;
+      assert.equal(fields.state.textContent, "게시 중");
+    }
+    const next = "b".repeat(64);
+    navigate("#v2." + next, timing !== "input");
+    if (timing === "delayed" || timing === "failed") assert.equal(calls[0].signal.aborted, true);
+    assert.equal(fields.code.value, "");
+    assert.equal(fields.detail.hidden, true);
+    assert.equal(fields.state.textContent, "");
+    assert.equal(fields.description.textContent, "");
+    assert.equal(fields.lookup.hidden, false);
+    await click();
+    assert.equal(calls.length, previous ? 1 : 0);
+    fields.code.value = "2".repeat(32);
+    await click();
+    assert.equal(calls.at(-1).body, next + "." + "2".repeat(32));
+    if (timing === "failed") first.reject(new Error("offline"));
+    else first.resolve(Response.json({ state: "live" }));
+    await previous;
+    assert.equal(fields.state.textContent, "승인 기간 종료");
+    assert.equal(fields.state.focused, true);
+    assert.equal(fields.notice.textContent, "");
+    navigate("#invalid");
+    assert.equal(fields.state.textContent, "");
+    assert.equal(fields.lookup.hidden, true);
+    assert.match(fields.notice.textContent, /다시 열어/);
+    assert.equal(calls.length, previous ? 2 : 1);
+  }
+});
+
+test("lookup errors require reopening the link and history never repeats a request", async () => {
+  for (const status of [404, 429, 503]) {
+    let count = 0;
+    const { fields, navigate } = statusScreen(async () => {
+      count++;
+      return new Response(null, { status });
+    });
+    fields.code.value = confirmation;
+    await fields.lookup.onclick({ isTrusted: true });
+    assert.match(fields.notice.textContent, /메일의 링크를 다시 열어/);
+    assert.equal(fields.notice.focused, true);
+    assert.equal(fields.lookup.hidden, true);
+    navigate(fragment);
+    assert.equal(fields.code.value, "");
+    assert.equal(fields.lookup.hidden, false);
+    navigate("");
+    assert.equal(fields.lookup.hidden, true);
+    assert.equal(count, 1);
+  }
+  let calls = 0;
+  const { fields, navigate } = statusScreen(() => calls++, false);
+  navigate(fragment);
+  fields.code.value = confirmation;
+  await fields.lookup.onclick({ isTrusted: true });
+  assert.equal(calls, 0);
+  assert.equal(fields.lookup.hidden, true);
+  assert.doesNotMatch(fields.notice.textContent, /일본/);
+});
+
+test("a stale single-link script cannot enable lookup in the new page", () => {
+  const dir = path.join(promoteDir, "status");
+  assert.match(fs.readFileSync(path.join(dir, "index.html"), "utf8"), /src="links\.js"/);
+  const entry = fs.readFileSync(path.join(dir, "links.js"), "utf8");
+  const fields = { lookup: { onclick: assert.fail }, verification: {}, duration: {}, notice: {} };
+  const window = {};
+  let replaced;
+  require("node:vm").runInNewContext(entry.replace(/^import .*;\n/, ""), {
+    window, document: { getElementById: id => fields[id] },
+    location: { pathname: "/promote/status/" }, history: { replaceState(_, unused, value) { replaced = value; } },
+  });
+  window.onhashchange();
+  assert.equal(replaced, "/promote/status/");
+  assert.equal(fields.lookup.onclick, null);
+  assert.equal(fields.lookup.hidden, true);
+  assert.equal(fields.verification.hidden, true);
+  assert.match(fields.notice.textContent, /다시 열어/);
+});
+
 test("unmigrated database never stores an original", async t => {
   const { db, env, originals } = await fixture(t);
-  for (const change of ["DROP TRIGGER receipt", "ALTER TABLE notifications DROP COLUMN payload_hash",
+  for (const change of ["ALTER TABLE applications DROP COLUMN confirmation_hash", "DROP TRIGGER receipt", "ALTER TABLE notifications DROP COLUMN payload_hash",
     "DROP INDEX applications_quota", "CREATE INDEX applications_recipient ON applications(email, received)",
     "DROP INDEX applications_quota; CREATE INDEX applications_quota ON applications(email, received)"]) {
     db.exec("SAVEPOINT missing");
@@ -1623,15 +1749,9 @@ test("provider conflicts on retry are never reported as accepted", async t => {
 });
 
 test("ended approval does not imply display", async () => {
-  const fields = {};
-  const context = {
-    window: new EventTarget(), get: id => fields[id] ??= {}, states: { ended: "승인 기간 종료" },
-    document: statusDocument(true), location: { hash: "#" + "a".repeat(64), pathname: "/promote/status/" }, history: { replaceState() {} },
-    api: async () => ({ json: () => ({ state: "ended", start: today(-2), end: today(-1) }) }),
-  };
-  require("node:vm").runInNewContext(pageScript("status"), context);
-  fields.lookup.onclick({ isTrusted: true });
-  await new Promise(setImmediate);
+  const { fields } = statusScreen(async () => Response.json({ state: "ended", start: today(-2), end: today(-1) }));
+  fields.code.value = confirmation;
+  await fields.lookup.onclick({ isTrusted: true });
   assert.match(fields.description.textContent, /승인 기간/);
   assert.doesNotMatch(fields.description.textContent, /게시 기간/);
 });
@@ -1679,7 +1799,7 @@ test("old and missing policy records stay private but remain readable, revocable
     const detail = await (await call(path)).json();
     assert.equal(detail.policyCurrent, false);
     assert.ok(detail.mail.every(item => !item.retry));
-    assert.equal((await (await call("status", token, null)).json()).state, "approved");
+    assert.equal((await (await call("status", proof(token), null)).json()).state, "approved");
     assert.deepEqual(await (await call("promotions")).json(), []);
     assert.equal((await call("promotions/" + public_id + ".png")).status, 404);
     for (const event of ["received", "approved"]) {
@@ -1758,7 +1878,7 @@ function restrictionCase({ db, originals }) {
   function erase({ id, received }) {
     assert.equal(originals.has(id), false);
     const sql = fs.readFileSync(path.join(__dirname, "../workers/promotions.sql"), "utf8");
-    const rotation = sql.slice(sql.indexOf("CREATE TRIGGER rotate_intake")).trim().slice(0, -1);
+    const rotation = sql.match(/CREATE TRIGGER rotate_intake[\s\S]+?\nEND;/)[0].slice(0, -1);
     return db.prepare(`DELETE FROM applications WHERE id=? AND received=? AND restriction='stopped'
       AND EXISTS (SELECT 1 FROM intake WHERE singleton=1 AND typeof(generation)='text'
         AND length(CAST(generation AS BLOB))=32 AND length(generation)=32 AND generation NOT GLOB '*[^0-9a-f]*')
@@ -1773,6 +1893,8 @@ test("intake migration of the empty prior schema matches a fresh installation", 
   const { DatabaseSync } = require("node:sqlite");
   const sql = fs.readFileSync(path.join(__dirname, "../workers/promotions.sql"), "utf8");
   const offset = sql.indexOf("-- Intake safeguards.");
+  const verifier = sql.indexOf("ALTER TABLE applications ADD COLUMN confirmation_hash");
+  assert.ok(verifier > offset);
   assert.ok(offset > 0);
   const fresh = new DatabaseSync(":memory:");
   const prior = new DatabaseSync(":memory:");
@@ -1781,7 +1903,8 @@ test("intake migration of the empty prior schema matches a fresh installation", 
     fresh.exec(sql);
     prior.exec(sql.slice(0, offset));
     assert.equal(definitions(prior).length, 6);
-    prior.exec(sql.slice(offset));
+    prior.exec(sql.slice(offset, verifier));
+    prior.exec(sql.slice(verifier));
     assert.deepEqual(definitions(prior), definitions(fresh));
     for (const db of [fresh, prior]) {
       assert.equal(db.prepare("SELECT count(*) n FROM applications").get().n, 0);
@@ -1816,7 +1939,7 @@ test("publication restriction preserves the decision while processing stop block
   }
   const [a, b, c] = paths;
   const path = "admin/" + a.id;
-  const own = () => call("status", a.token, null);
+  const own = () => call("status", proof(a.token), null);
   const list = async () => (await call("promotions")).json();
   const log = notices(a.id);
   const other = notices(b.id);
@@ -1850,7 +1973,7 @@ test("publication restriction preserves the decision while processing stop block
   assert.equal(row(c.id), undefined);
   assert.deepEqual(row(b.id), b);
   assert.deepEqual(notices(b.id), other);
-  assert.equal((await call("status", b.token, null)).status, 200);
+  assert.equal((await call("status", proof(b.token), null)).status, 200);
   assert.equal((await call("promotions/" + b.public_id + ".png")).status, 200);
   assert.equal(mail.length, 6);
 });
@@ -1886,7 +2009,7 @@ test("only confirmed erasure rotates intake and fences late inserts without chan
   const count = originals.size;
   assert.equal((await send(application(), env)).status, 409);
   assert.equal(originals.size, count);
-  assert.equal((await call("status", a.token, null)).status, 404);
+  assert.equal((await call("status", proof(a.token), null)).status, 404);
   assert.deepEqual(await (await send(application({ title: "other", generation: next }), env)).json(), { id: b });
   assert.deepEqual(row(b), keep);
   assert.deepEqual(notices(b), history);
@@ -2020,7 +2143,7 @@ test("a stopped duplicate reveals only the restriction even after a lost insert 
   assert.equal(originals.size, 1);
   assert.equal(row([...originals.keys()][0]).restriction, "stopped");
   assert.equal(mail.length, 0);
-  assert.deepEqual(matches, Array(2).fill({ restriction: "stopped", id: null, token: null, pending: null }));
+  assert.deepEqual(matches, Array(2).fill({ restriction: "stopped", matches: null, id: null, token: null, pending: null }));
 });
 
 test("a stopped pending receipt never sends but an unrelated pending receipt recovers", async t => {
@@ -2238,7 +2361,7 @@ test("a stale check before KV or an unavailable last read never grants access", 
     if (sql.startsWith("SELECT restriction")) throw Error("unavailable");
     return prepare(sql);
   };
-  assert.equal((await call("status", a.token, null)).status, 503);
+  assert.equal((await call("status", proof(a.token), null)).status, 503);
   assert.equal((await call("admin/" + id + "/image")).status, 503);
   env.DB.prepare = sql => {
     if (sql.includes("count(*) AS total")) {
@@ -2308,15 +2431,17 @@ test("a late stop removes stale results from the admin list and feed, keeping ot
 test("pagehide after a committed POST preserves one receipt across KST midnight and a failed check", async t => {
   const now = Date.parse("2030-01-01T14:59:59Z");
   t.mock.method(Date, "now", () => now);
-  const { env, mail, originals } = await fixture(t);
+  const { env, mail, originals, call } = await fixture(t);
   const committed = Promise.withResolvers(), late = Promise.withResolvers();
   t.after(() => late.resolve());
   const receipts = [];
+  const codes = [];
   let checks = 0;
   const { elements, ids, listeners } = applicationScreen("true", testPolicy, exampleNotice(),
     withApproval(formScript, exampleNotice()), async (_, options) => {
       const response = await send(application({ start: elements.start.value, end: elements.end.value,
-        generation: options.body.get("generation") }), env);
+        confirmation: options.body.get("confirmation"), generation: options.body.get("generation") }), env);
+      codes.push(options.body.get("confirmation"));
       receipts.push([response.status, (await response.clone().json()).id]);
       if (receipts.length === 1) {
         committed.resolve();
@@ -2349,7 +2474,16 @@ test("pagehide after a committed POST preserves one receipt across KST midnight 
   await submit();
   const id = receipts[0][1];
   assert.deepEqual(receipts, [[201, id], [200, id]]);
+  assert.match(codes[0], /^[a-f0-9]{32}$/);
+  assert.equal(codes[0], codes[1]);
+  assert.ok(ids.result.textContent.includes("비공개 확인번호 " + codes[0]));
+  assert.ok(!mail[0].text.includes(codes[0]));
+  const token = mail[0].text.split("#v2.")[1];
+  assert.deepEqual(await (await call("status", token + "." + codes[0], null)).json(), { state: "received" });
   assert.ok(ids.result.textContent.includes(id.slice(0, 12)));
+  listeners.pagehide();
+  assert.ok(!ids.result.textContent.includes(codes[0]));
+  assert.ok(!ids.result.textContent.includes(id.slice(0, 12)));
   assert.equal(mail.length, 1);
   assert.equal(originals.size, 1);
   listeners.pageshow?.();
@@ -2510,7 +2644,7 @@ test("rolling email quota releases just one slot on full stop, not on publicatio
   const stopped = await submit("C");
   assert.equal(stopped.status, 409);
   assert.equal(await stopped.text(), "");
-  assert.equal((await call("status", row(c.id).token, null)).status, 404);
+  assert.equal((await call("status", proof(row(c.id).token), null)).status, 404);
   assert.deepEqual(await (await submit("A")).json(), a);
   assert.equal(mail.length, 3);
   // Both distinct applications must get past the preliminary quota check.
@@ -2598,7 +2732,7 @@ test("lost insert response during another application's expiry needs consent and
   const { elements, listeners, ids } = applicationScreen("true", testPolicy, exampleNotice(),
     withApproval(formScript, exampleNotice()), async (_, options) => {
       const response = await send(application({ start: elements.start.value, end: elements.end.value,
-        generation: options.body.get("generation"), image: options.body.get("image") }), env);
+        confirmation: options.body.get("confirmation"), generation: options.body.get("generation"), image: options.body.get("image") }), env);
       attempts.push([response.status, await response.clone().text()]);
       return response;
     }, () => [2, 3].includes(++checks) ? new Response(null, { status: 503 }) : metadata(generation()));
@@ -2643,9 +2777,11 @@ test("lost insert response during another application's expiry needs consent and
 test("editing after an uncertain submission preserves the warning through checks and a separate receipt", async () => {
   for (const field of ["title", "image"]) {
     const statuses = [503, 409, 429, 201];
+    const codes = [];
     let checks = 0;
     const { elements, listeners, ids } = applicationScreen("true", testPolicy, exampleNotice(),
-      withApproval(formScript, exampleNotice()), () => {
+      withApproval(formScript, exampleNotice()), (_, options) => {
+        codes.push(options.body.get("confirmation"));
         const status = statuses.shift();
         return status === 201 ? Response.json({ id: "b".repeat(64) }, { status }) : new Response(null, { status });
       }, () => {
@@ -2678,6 +2814,9 @@ test("editing after an uncertain submission preserves the warning through checks
     assert.match(ids.result.textContent, /이전 신청.*확인.*이번.*접수 번호 b{12}/);
     assert.equal(checks, 6);
     assert.equal(statuses.length, 0);
+    assert.notEqual(codes[0], codes.at(-1));
+    assert.ok(!ids.result.textContent.includes(codes[0]));
+    assert.ok(ids.result.textContent.includes(codes.at(-1)));
   }
 });
 

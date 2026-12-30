@@ -75,3 +75,8 @@ BEGIN
   UPDATE intake SET generation = lower(hex(randomblob(16))) WHERE singleton = 1;
   SELECT CASE WHEN changes() != 1 THEN raise(ABORT, 'missing intake generation') END;
 END;
+
+-- Only on an empty intake. The type check also rejects NULL, without a shared default.
+ALTER TABLE applications ADD COLUMN confirmation_hash TEXT
+  CHECK (typeof(confirmation_hash) = 'text' AND length(CAST(confirmation_hash AS BLOB)) = 64
+    AND length(confirmation_hash) = 64 AND confirmation_hash NOT GLOB '*[^0-9a-f]*');

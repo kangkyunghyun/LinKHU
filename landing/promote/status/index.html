@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex,nofollow">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob:; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>홍보 신청 상태 | LinKHU</title>
   <link rel="icon" href="../../assets/linkhu-icon.png">
@@ -12,7 +12,7 @@
   <link rel="stylesheet" href="../promote.css">
   <link rel="stylesheet" href="../review.css">
   <script src="../../theme.js"></script>
-  <script type="module" src="status.js"></script>
+  <script type="module" src="links.js"></script>
 </head>
 <body>
   <header>
@@ -22,11 +22,14 @@
   <main>
     <h1>홍보 신청 상태</h1>
     <noscript>이 화면을 사용하려면 자바스크립트를 켜 주세요.</noscript>
-    <p id="notice" role="status" tabindex="-1">신청 상태는 안내 메일의 전용 링크에서만 확인할 수 있어요.</p>
+    <p id="notice" role="status" tabindex="-1">신청 상태는 안내 메일의 전용 링크와 접수 완료 화면의 비공개 확인번호로 확인할 수 있어요.</p>
+    <p>잘못 받았거나 번호를 잃어버렸다면 링크나 번호를 보내지 말고 privacy@nageunelab.com으로 알려 주세요.</p>
+    <label id="verification" hidden>비공개 확인번호 (영문 소문자와 숫자 32자)
+      <input id="code" autocomplete="off" autocapitalize="none" spellcheck="false" required pattern="[a-f0-9]{32}" aria-describedby="notice">
+    </label>
     <button id="lookup" type="button" aria-describedby="notice" hidden>내 신청 상태 확인</button>
     <article id="detail" hidden>
-      <h2 id="state"></h2>
-      <p id="receipt"></p>
+      <h2 id="state" tabindex="-1" aria-describedby="description"></h2>
       <p id="description"></p>
     </article>
     <p id="duration" hidden>접수일부터 최대 30일간 조회할 수 있으며 더 일찍 종료될 수 있어요. 링크를 다른 사람에게 공유하지 마세요.</p>

@@ -11,6 +11,7 @@ const intakeOrigin = "";
 const endpoint = intakeOrigin && new URL("/applications", intakeOrigin);
 
 let retryStart;
+let privateCode;
 let unconfirmed = false;
 let editedAfterSend = false;
 
@@ -90,12 +91,15 @@ function cancelSubmission() {
 
 window.addEventListener("pagehide", () => {
   cancelSubmission();
+  if (section.hidden) showResult("접수 화면을 닫아 확인번호를 지웠어요. 분실했다면 privacy@nageunelab.com으로 문의해 주세요.");
   fields.consent.checked = fields.transfer.checked = false;
 });
 window.addEventListener("pageshow", update);
 form.addEventListener("input", (event) => {
   cancelSubmission();
-  if (unconfirmed && event?.target !== fields.consent && event?.target !== fields.transfer) {
+  const edited = event?.target !== fields.consent && event?.target !== fields.transfer;
+  if (edited) privateCode = undefined;
+  if (unconfirmed && edited) {
     editedAfterSend = true;
     unconfirmed = false;
     retryStart = undefined;
@@ -156,6 +160,9 @@ form.addEventListener("submit", async (event) => {
     if (request !== pending) return;
     body.set("image", body.get("image"), "banner");
     body.set("generation", generation);
+    // An unchanged retry must prove it came from this submission, even after a lost response.
+    privateCode ??= crypto.randomUUID().replaceAll("-", "");
+    body.set("confirmation", privateCode);
     section.disabled = true;
     submit.textContent = "보내는 중…";
     request.stage = "sending";
@@ -201,8 +208,10 @@ form.addEventListener("submit", async (event) => {
       preview.alt = "";
       document.getElementById("instructions").hidden = true;
       section.hidden = true;
-      const confirmation = response.status === 200 ? "이번에 보낸 내용은 이미 접수됐습니다." : "이번 신청을 접수했습니다.";
-      showResult(confirmation + " 접수 번호 " + id.slice(0, 12) + " (보관해 주세요). 접수 메일의 전용 링크에서 상태를 확인할 수 있어요. 검토 결과는 이메일로 안내해요. 스팸함에도 메일이 없으면 다시 신청하지 말고 privacy@nageunelab.com으로 접수 번호를 적어 문의해 주세요. 공개 이슈에 접수 번호를 올리지 마세요. 전용 링크는 누구와도 공유하지 마세요.");
+      const message = response.status === 200 ? "이번에 보낸 내용은 이미 접수됐습니다." : "이번 신청을 접수했습니다.";
+      showResult(message + " 접수 번호 " + id.slice(0, 12) + " · 비공개 확인번호 " + privateCode
+        + " (이 화면에서만 보여요. 안전하게 보관해 주세요). 검토 결과가 준비되면 이메일로 알려 드려요. 메일의 링크와 확인번호가 모두 있어야 조회할 수 있어요. 메일을 받지 못하거나 번호를 잃어버렸다면 다시 신청하지 말고 privacy@nageunelab.com으로 문의해 주세요. 링크와 확인번호는 문의 메일로 보내거나 공개 이슈에 올리지 마세요.");
+      privateCode = undefined;
     } else {
       throw new Error();
     }

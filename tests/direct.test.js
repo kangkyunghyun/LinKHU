@@ -12,9 +12,12 @@ const notice = { origin, date };
 const today = () => new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10);
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAQAAAABCAYAAAD5PA/NAAAADElEQVR4AWJiQAMAAAAA//+ooHklAAAABklEQVQDAAAzAAMJRmEdAAAAAElFTkSuQmCC", "base64");
 
+const confirmation = "1".repeat(32);
+const proof = token => token + "." + confirmation;
+
 function application(generation, changes = {}) {
   const form = new FormData();
-  const data = { generation, title: "동아리", category: "동아리", url: "https://example.org",
+  const data = { generation, confirmation, title: "동아리", category: "동아리", url: "https://example.org",
     description: "소개", start: today(), end: today(), email: "test@example.org",
     image: new Blob([png], { type: "image/png" }), consent: "yes", transfer: "yes", policy: date, ...changes };
   for (const [name, value] of Object.entries(data)) form.set(name, value);
@@ -42,7 +45,7 @@ async function fixture(t, approved = notice, enabled = true) {
   };
   await f.start(true);
   f.call = (route, body, ip = config.ADMIN_IP, headers = {}) => {
-    const source = ["/intake", "/applications"].includes(route) ? { Origin: formOrigin } : { "X-LinKHU": "1", Origin: origin };
+    const source = ["/intake", "/applications", "/status"].includes(route) ? { Origin: formOrigin } : { "X-LinKHU": "1", Origin: origin };
     return f.app.handle(new Request(origin + route, {
       method: body === undefined ? "GET" : "POST", body, headers: { ...source, ...headers },
     }), ip);
@@ -57,6 +60,7 @@ test("direct server cannot open intake with the old preview or disclose files", 
   for (const route of ["/intake", "/applications"]) {
     assert.equal((await f.call(route, route === "/intake" ? undefined : application("x"))).status, 503);
   }
+  assert.equal((await f.call("/status", proof("a".repeat(64)))).status, 503);
   assert.equal(f.mail.length, 0);
   assert.equal((await f.call("/promote/")).status, 404);
   for (const route of ["/db.sqlite", "/server/direct.mjs", "/workers/promotions.sql", "/promote/?a", "/promotions"]) {
@@ -74,8 +78,8 @@ test("direct receipt, confidential review, status, stop, erase and stale generat
   assert.equal(again.id, id);
   assert.equal(f.mail.length, 1);
   const link = f.mail[0].text.split("\n").at(-1);
-  assert.ok(link.startsWith(origin + "/promote/status/#"));
-  const token = link.split("#")[1];
+  assert.ok(link.startsWith(formOrigin + "/promote/status/#v2."));
+  const token = link.split("#v2.")[1];
   await f.start(false);
   assert.equal((await f.call("/admin")).status, 401);
   assert.equal((await f.call("/admin", undefined, "192.0.2.1", {
@@ -85,14 +89,26 @@ test("direct receipt, confidential review, status, stop, erase and stale generat
   assert.equal((await f.admin("/" + id + "/review", "")).status, 204);
   assert.equal((await f.admin("/" + id + "/reject", "시험 사유")).status, 204);
   assert.equal(f.mail.length, 2);
-  assert.equal((await (await f.call("/status", token)).json()).reason, "시험 사유");
+  assert.equal((await (await f.call("/status", proof(token))).json()).reason, "게시 기준을 충족하지 않았어요.");
+  assert.match(f.mail[0].subject, /접수/);
+  assert.match(f.mail[1].subject, /검토 결과/);
+  assert.notEqual(f.mail[0].key, f.mail[1].key);
+  for (const { subject, text, key } of f.mail) {
+    assert.match(text, /privacy@nageunelab\.com/);
+    assert.match(key, /^[a-f0-9]{64}$/);
+    assert.doesNotMatch(subject + text, /승인|반려|철회|시험 사유|동아리|접수 번호|소개/);
+    for (const value of [id.slice(0, 12), confirmation, today(), origin, "test@example.org"]) {
+      assert.ok(!(subject + text + key).includes(value));
+    }
+  }
   const { received } = await (await f.admin("/" + id)).json();
   assert.equal(f.store.restrict(id, received + 1, "stopped"), 0);
   assert.equal(f.store.restrict(id, received, "stopped"), 1);
-  assert.equal((await f.call("/status", token)).status, 404);
+  assert.equal((await f.call("/status", proof(token))).status, 404);
   assert.equal((await f.admin("/" + id + "/image")).status, 404);
   assert.equal((await f.call("/applications", application(g))).status, 409);
   assert.equal(f.store.erase(id, received), 1);
+  assert.equal((await f.call("/status", proof(token))).status, 404);
   assert.notEqual(await f.generation(), g);
   assert.equal((await f.call("/applications", application(g))).status, 409);
   assert.equal(f.mail.length, 2);
@@ -107,24 +123,30 @@ test("direct pages and APIs isolate the two allowed origins and limit only the s
   for (const route of ["/promote/admin/", "/promote/admin/admin.js", "/admin"]) {
     assert.equal((await f.call(route, undefined, visitor, { "X-Forwarded-For": f.config.ADMIN_IP })).status, 403);
   }
-  for (const route of ["/promote/status/", "/promote/admin/"]) {
-    const response = await f.call(route);
-    assert.equal(response.headers.get("Referrer-Policy"), "no-referrer");
-    assert.match(response.headers.get("Content-Security-Policy"), /connect-src 'self'/);
-    assert.equal(response.headers.get("Access-Control-Allow-Origin"), null);
-    const html = await response.text();
-    assert.match(html, /data-direct/);
-    for (const [, src] of html.matchAll(/<(?:link|script|img) [^>]*(?:src|href)="([^"]+)"/g)) {
-      const asset = new URL(src, origin + route);
-      assert.equal(asset.origin, origin);
-      assert.equal((await f.call(asset.pathname)).status, 200);
-    }
+  assert.equal((await f.call("/promote/status/")).status, 404);
+  const route = "/promote/admin/";
+  const adminPage = await f.call(route);
+  assert.equal(adminPage.headers.get("Referrer-Policy"), "no-referrer");
+  assert.match(adminPage.headers.get("Content-Security-Policy"), /connect-src 'self'/);
+  assert.equal(adminPage.headers.get("Access-Control-Allow-Origin"), null);
+  const html = await adminPage.text();
+  assert.match(html, /data-direct/);
+  for (const [, src] of html.matchAll(/<(?:link|script|img) [^>]*(?:src|href)="([^"]+)"/g)) {
+    const asset = new URL(src, origin + route);
+    assert.equal(asset.origin, origin);
+    assert.equal((await f.call(asset.pathname)).status, 200);
   }
   assert.equal((await f.call("/intake", undefined, visitor, { Origin: origin })).status, 403);
   assert.equal((await f.call("/applications", application("x"), visitor, { Origin: "null" })).status, 403);
-  assert.equal((await f.call("/status", "x", visitor, { Origin: formOrigin })).status, 403);
-  assert.equal((await f.call("/status", "x", visitor, { Origin: "null", "Sec-Fetch-Site": "same-origin" })).status, 404);
-  assert.equal((await f.call("/status", "x", visitor, { "X-LinKHU": "" })).status, 403);
+  for (const source of [origin, "null", formOrigin + ".example.org"]) {
+    const blocked = await f.call("/status", "x", visitor, { Origin: source });
+    assert.equal(blocked.status, 403);
+    assert.equal(blocked.headers.get("Access-Control-Allow-Origin"), null);
+  }
+  const response = await f.call("/status", "x", visitor);
+  assert.equal(response.status, 404);
+  assert.equal(response.headers.get("Access-Control-Allow-Origin"), formOrigin);
+  assert.equal(response.headers.get("Cache-Control"), "no-store");
   for (let i = 0; i < 6; i++) {
     const res = await f.call("/intake", undefined, visitor, { "CF-Connecting-IP": "192.0.2." + i });
     assert.equal(res.status, i === 5 ? 429 : 200);
@@ -197,14 +219,20 @@ test("2 MiB originals, bounded approval, withdrawal and restart expiry use the s
   assert.equal(f.mail.length, 1);
   assert.equal((await approve(1400000)).status, 204);
   assert.equal(db.prepare("SELECT publication FROM applications").get().publication, clean.toString("base64"));
-  assert.equal((await (await f.call("/status", row.token)).json()).state, "approved");
+  assert.equal((await (await f.call("/status", proof(row.token))).json()).state, "approved");
   assert.equal(f.store.restrict(id, row.received, "publication"), 1);
   assert.equal(f.store.erase(id, row.received), 0);
   assert.equal((await f.admin("/" + id + "/withdraw", "")).status, 204);
   assert.equal(f.mail.length, 3);
+  assert.equal(f.mail[1].subject, f.mail[2].subject);
+  assert.equal(f.mail[1].text, f.mail[2].text);
+  assert.notEqual(f.mail[1].key, f.mail[2].key);
+  for (const { text, subject } of f.mail) {
+    assert.doesNotMatch(text + subject, /승인|철회|반려|\d{4}-\d{2}-\d{2}/);
+  }
   assert.equal(db.prepare("SELECT publication FROM applications").get().publication, null);
   db.exec("UPDATE applications SET expires=0");
-  assert.equal((await f.call("/status", row.token)).status, 404);
+  assert.equal((await f.call("/status", proof(row.token))).status, 404);
   await f.start(false);
   for (const table of ["applications", "notifications", "originals"]) {
     assert.equal(f.store.db.prepare("SELECT count(*) n FROM " + table).get().n, 0);
@@ -332,6 +360,16 @@ test("only the pinned ingress may supply HTTPS, host and one client IP for multi
     "Content-Type: " + body.headers.get("Content-Type"), "Content-Length: " + bytes.length].join("\r\n"), bytes);
   assert.match(response, /^HTTP\/1.1 201/);
   assert.equal(f.mail.length, 1);
+  const token = f.mail[0].text.split("#v2.")[1];
+  const lookup = (value, source) => request("POST /status", [forward(visitor), "Origin: " + source,
+    "Content-Type: text/plain;charset=UTF-8", "Content-Length: " + value.length].join("\r\n"), Buffer.from(value));
+  assert.match(await lookup(token, formOrigin), /^HTTP\/1.1 404/);
+  assert.match(await lookup(proof(token), origin), /^HTTP\/1.1 403/);
+  const result = await lookup(proof(token), formOrigin);
+  assert.match(result, /^HTTP\/1.1 200/);
+  assert.ok(result.toLowerCase().includes("access-control-allow-origin: " + formOrigin));
+  assert.ok(result.includes('{"state":"received"}'));
+  assert.ok(!result.includes(token) && !result.includes(confirmation));
 });
 
 for (const missing of ["received", "rejected", "approved", "withdrawn"]) {
@@ -428,4 +466,64 @@ test("a shared fixed window drops IP counts for failed lookups and intake checks
   assert.equal((await f.call("/status", "invalid")).status, 404);
   assert.equal((await f.call("/intake")).status, 200);
   assert.equal(f.mail.length, 0);
+});
+
+test("a lost receipt requires the original proof and an email alone cannot recover it", async t => {
+  const f = await fixture(t);
+  const g = await f.generation();
+  const other = "2".repeat(32);
+  const submit = code => f.call("/applications", application(g, { confirmation: code }));
+  const first = await submit(confirmation);
+  assert.equal(first.status, 201);
+  const { id } = await first.json();
+  const token = f.mail[0].text.split("#v2.")[1];
+  await f.start(false);
+  const duplicate = await submit(other);
+  assert.equal(duplicate.status, 409);
+  assert.equal(await duplicate.text(), "");
+  const retry = await submit(confirmation);
+  assert.equal(retry.status, 200);
+  assert.deepEqual(await retry.json(), { id });
+  assert.equal(f.mail.length, 1);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM originals").get().n, 1);
+  const { confirmation_hash } = f.store.db.prepare("SELECT confirmation_hash FROM applications").get();
+  assert.equal(confirmation_hash, require("node:crypto").createHash("sha256").update(confirmation).digest("hex"));
+  for (const invalid of [null, Buffer.from(confirmation_hash), confirmation_hash + "\0", "Z".repeat(64)]) {
+    assert.throws(() => f.store.db.prepare("UPDATE applications SET confirmation_hash=? WHERE id=?").run(invalid, id),
+      /CHECK constraint/);
+  }
+  const admin = await (await f.admin("/" + id)).text();
+  assert.ok(!admin.includes(confirmation_hash) && !admin.includes(confirmation) && !admin.includes(token));
+  for (const body of [token, id, token + "." + other, proof(id), proof(token) + "0"]) {
+    const response = await f.call("/status", body);
+    assert.equal(response.status, 404);
+    assert.equal(await response.text(), "");
+  }
+  assert.equal((await f.call("/status", proof(token))).status, 429);
+  const result = await f.call("/status", proof(token), "192.0.2.9");
+  assert.deepEqual(await result.json(), { state: "received" });
+  for (const bad of ["", "z".repeat(32)]) assert.equal((await submit(bad)).status, 400);
+});
+
+test("lookup pairs are bound to one application even after intake is paused", async t => {
+  const f = await fixture(t);
+  const g = await f.generation();
+  const legacy = application(g);
+  legacy.delete("confirmation");
+  assert.equal((await f.call("/applications", legacy)).status, 400);
+  const second = "b".repeat(32);
+  for (const [title, code] of [["A", confirmation], ["B", second]]) {
+    assert.equal((await f.call("/applications", application(g, { title, confirmation: code }))).status, 201);
+  }
+  const [a, b] = f.mail.map(mail => mail.text.split("#v2.")[1]);
+  f.config.PROMOTIONS_ENABLED = "false";
+  await f.start(false);
+  for (const body of [a + "." + second, proof(b), "", "a".repeat(96)]) {
+    const res = await f.call("/status", body);
+    assert.equal(res.status, 404);
+    assert.equal(await res.text(), "");
+  }
+  const result = await f.call("/status", b + "." + second);
+  assert.deepEqual(await result.json(), { state: "received" });
+  assert.equal(f.mail.length, 2);
 });
