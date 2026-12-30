@@ -1412,9 +1412,9 @@ function offline(t, f) {
   const packet = path.join(env.HANDOFF_DIR, "events.sqlite");
   const archive = path.join(env.ARCHIVE_DIR, "archive.sqlite");
   const digest = file => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
-  const run = (command, success = true, overrides = {}) => {
+  const run = (command, success = true, overrides = {}, input) => {
     const result = require("node:child_process").spawnSync(process.execPath, ["server/retention.mjs", command], {
-      env: { ...env, ...overrides }, encoding: "utf8",
+      env: { ...env, ...overrides }, encoding: "utf8", input: JSON.stringify(input),
     });
     assert.equal(result.stdout, "");
     assert.equal(result.stderr, success ? "" : "Audit reconciliation required.\n", command);
@@ -1671,3 +1671,218 @@ test("receiver rolls back a failed insert, preserves interruption evidence and n
   }
   assert.equal(inspect(live, db => db.prepare("SELECT count(*) n FROM retained").get().n), 0);
 });
+
+async function uncertainCase(t, state) {
+  const f = await fixture(t, notice, true, rightsPolicy);
+  f.config.RIGHTS_ENABLED = "true";
+  const generation = await f.generation();
+  const { id } = await (await f.call("/applications", application(generation))).json();
+  const { id: other } = await (await f.call("/applications", application(generation, { title: "second" }))).json();
+  assert.equal((await f.call("/rights", JSON.stringify(rightsData(f.store.rightsGeneration())))).status, 204);
+  assert.equal((await f.admin("/" + id + "/review", "")).status, 204);
+  if (state === "unknown") globalThis.fetch.mock.mockImplementationOnce(async () => { throw Error("lost"); });
+  else f.store.db.exec(`CREATE TEMP TRIGGER fault BEFORE UPDATE ON notifications
+    WHEN NEW.state='accepted' BEGIN SELECT raise(ABORT, 'settlement'); END`);
+  assert.equal((await f.admin("/" + id + "/reject", "synthetic")).status, 204);
+  const target = f.store.db.prepare("SELECT received,record_key FROM applications JOIN originals USING(id) WHERE id=?").get(id);
+  assert.equal(f.store.db.prepare("SELECT state FROM notifications WHERE event='rejected'").get().state, state);
+  assert.equal(globalThis.fetch.mock.callCount(), 3);
+  const tools = offline(t, f);
+  const { env } = tools;
+  function approval(action) {
+    return { action, data: env.DATA_SHA256, audit: env.AUDIT_SHA256, generation: 0, last: Number(env.AUDIT_LAST_SEQ),
+      sending: Number(state === "sending"), unknown: Number(state === "unknown"), cleanShutdown: true, drained: true,
+      isolated: true, exclusive: true, reconciled: true, authorized: true };
+  }
+  return { ...tools, f, generation, id, other, target, approval };
+}
+
+for (const state of ["sending", "unknown"]) {
+  test("offline handoff preserves " + state + " without settling or retrying", async t => {
+    const { f, env, id, run, approval, close, inspect, digest, packet, archive } = await uncertainCase(t, state);
+    // Keep the sending lease well away from the boundary during this comparison.
+    if (state === "sending") f.store.db.exec("UPDATE notifications SET last_attempt=last_attempt-120000 WHERE state='sending'");
+    const before = (await (await f.admin("/" + id)).json()).mail;
+    const data = path.join(f.dir, "intake.sqlite");
+    const audit = path.join(env.AUDIT_DIR, "audit.sqlite");
+    const rows = close();
+    const permit = approval("export");
+    run("export", false);
+    for (const key of Object.keys(permit)) {
+      run("export", false, {}, { approval: { ...permit, [key]: null } });
+    }
+    assert.equal(fs.existsSync(packet), false);
+    run("export", true, {}, { approval: permit });
+    env.HANDOFF_SHA256 = digest(packet);
+    assert.deepEqual(inspect(packet, db => db.prepare("SELECT * FROM events ORDER BY seq").all()), rows);
+    run("init-archive");
+    env.ARCHIVE_SHA256 = digest(archive);
+    run("receive");
+    const next = { approval: approval("next") };
+    run("next", false, {}, next);
+    env.AUDIT_RELEASE = JSON.stringify({ data: env.DATA_SHA256, audit: env.AUDIT_SHA256, generation: 0,
+      last: rows.length, received: env.HANDOFF_SHA256, restored: true, authorized: true });
+    run("next", false);
+    run("next", false, {}, { approval: permit });
+    run("next", true, {}, next);
+    assert.equal(digest(data), env.DATA_SHA256);
+    assert.equal(digest(audit), env.AUDIT_SHA256);
+    const { openStore, createApp } = await import("../server/direct.mjs");
+    const config = { ...f.config, AUDIT_DIR: env.NEXT_AUDIT_DIR, AUDIT_GENERATION: "1",
+      AUDIT_SHA256: digest(path.join(env.NEXT_AUDIT_DIR, "audit.sqlite")) };
+    assert.throws(() => openStore(f.dir, false, { ...config, AUDIT_DIR: env.AUDIT_DIR }), /Unconfirmed/);
+    f.store = openStore(f.dir, false, config);
+    f.app = await createApp(f.store, config, notice, rightsPolicy);
+    assert.deepEqual((await (await f.admin("/" + id)).json()).mail, before);
+    assert.equal(f.store.db.prepare("SELECT state FROM notifications WHERE event='rejected'").get().state, state);
+    assert.equal(globalThis.fetch.mock.callCount(), 3);
+  });
+
+  test("purpose end only erases the approved stopped case with " + state, async t => {
+    const { f, id, other, target, env, close, run, approval, generation, digest, inspect, packet } = await uncertainCase(t, state);
+    const data = path.join(f.dir, "intake.sqlite");
+    const audit = path.join(env.AUDIT_DIR, "audit.sqlite");
+    const preserved = db => [
+      db.prepare("SELECT * FROM applications JOIN originals USING(id) JOIN notifications ON application=id WHERE id=?").all(other),
+      db.prepare("SELECT * FROM rights_requests").all(), db.prepare("SELECT * FROM rights_intake").all(),
+    ];
+    const before = preserved(f.store.db);
+    const command = "erase-unsettled";
+    const request = () => ({ id, received: target.received, approval: { ...approval(command),
+      target: target.record_key, received: target.received, purposeEnded: true,
+      evidence: state === "sending" ? "unconfirmed" : "documented" } });
+    close();
+    run(command, false, {}, request());
+    await f.start(false);
+    assert.equal(f.store.restrict(id, target.received, "stopped"), 1);
+    assert.equal(f.store.erase(id, target.received), 0);
+    const second = f.store.db.prepare("SELECT received FROM applications WHERE id=?").get(other);
+    assert.equal(f.store.restrict(other, second.received, "stopped"), 1);
+    const stopped = preserved(f.store.db);
+    assert.deepEqual(stopped.slice(1), before.slice(1));
+    close();
+    const original = env.DATA_SHA256;
+    const stale = request();
+    const denied = [
+      () => undefined, () => stale, () => ({ ...request(), id: other }),
+      () => ({ ...request(), received: target.received + 1 }),
+      () => ({ ...request(), approval: { ...request().approval, target: stopped[0][0].record_key } }),
+      () => ({ ...request(), id: other, received: second.received,
+        approval: { ...request().approval, target: stopped[0][0].record_key, received: second.received } }),
+      ...["received", "target", "evidence", "purposeEnded", "drained", "authorized", "audit", "data", "action", "sending", "unknown"]
+        .map(key => () => ({ ...request(), approval: { ...request().approval, [key]: null } })),
+    ];
+    for (const invalid of denied) {
+      run(command, false, {}, invalid());
+      assert.equal(digest(data), original);
+      await f.start(false);
+      close();
+    }
+    const input = request();
+    const previous = [fs.readFileSync(data), fs.readFileSync(audit)];
+    run(command, true, {}, input);
+    run(command, false, {}, input);
+    await f.start(false);
+    assert.equal(f.store.db.prepare("SELECT count(*) n FROM applications WHERE id=?").get(id).n, 0);
+    assert.equal(f.store.db.prepare("SELECT count(*) n FROM originals WHERE id=?").get(id).n, 0);
+    assert.equal(f.store.db.prepare("SELECT count(*) n FROM notifications WHERE application=?").get(id).n, 0);
+    assert.deepEqual(preserved(f.store.db), stopped);
+    assert.notEqual(await f.generation(), generation);
+    assert.equal((await f.call("/applications", application(generation))).status, 409);
+    assert.equal(globalThis.fetch.mock.callCount(), 3);
+    const rows = close();
+    const erased = rows.filter(e => e.outcome.startsWith("erased-"));
+    assert.equal(erased.length, 1);
+    assert.equal(erased[0].outcome, "erased-" + input.approval.evidence);
+    assert.equal(erased[0].targets, JSON.stringify([target.record_key]));
+    assert.ok(!JSON.stringify(rows).includes(id));
+    run("export");
+    assert.deepEqual(inspect(packet, db => db.prepare("SELECT * FROM events ORDER BY seq").all()), rows);
+    const current = [fs.readFileSync(data), fs.readFileSync(audit)];
+    [data, audit].forEach((file, i) => fs.writeFileSync(file, previous[i]));
+    run(command, false, {}, input);
+    run("export", false);
+    [data, audit].forEach((file, i) => fs.writeFileSync(file, current[i]));
+    assert.equal(digest(data), env.DATA_SHA256);
+    assert.equal(digest(audit), env.AUDIT_SHA256);
+  });
+}
+
+test("a competing writer or super-journal freezes unsettled work", async t => {
+  const { f, env, id, target, run, approval, close, digest, inspect } = await uncertainCase(t, "sending");
+  assert.equal(f.store.restrict(id, target.received, "stopped"), 1);
+  close();
+  const data = path.join(f.dir, "intake.sqlite");
+  const audit = path.join(env.AUDIT_DIR, "audit.sqlite");
+  const blocked = () => {
+    run("export", false, {}, { approval: approval("export") });
+    run("erase-unsettled", false, {}, { id, received: target.received, approval: { ...approval("erase-unsettled"),
+      target: target.record_key, received: target.received, purposeEnded: true, evidence: "unconfirmed" } });
+    assert.equal(digest(data), env.DATA_SHA256);
+    assert.equal(digest(audit), env.AUDIT_SHA256);
+  };
+  for (const file of [data, audit]) {
+    inspect(file, db => {
+      db.exec("BEGIN EXCLUSIVE");
+      blocked();
+      db.exec("ROLLBACK");
+    });
+  }
+  const journal = data + "-mjABC12345";
+  fs.writeFileSync(journal, "interrupted");
+  blocked();
+  await assert.rejects(f.start(false), /reconciliation/);
+  assert.equal(fs.readFileSync(journal, "utf8"), "interrupted");
+});
+
+for (const crash of [false, true]) {
+  test("unsettled erasure " + (crash ? "interruption preserves both journals" : "rolls back on audit failure"), async t => {
+    const { f, env, id, target, close, run, approval, scratch, inspect, digest } = await uncertainCase(t, "unknown");
+    assert.equal(f.store.restrict(id, target.received, "stopped"), 1);
+    close();
+    const data = path.join(f.dir, "intake.sqlite");
+    const audit = path.join(env.AUDIT_DIR, "audit.sqlite");
+    const command = "erase-unsettled";
+    const input = { id, received: target.received, approval: { ...approval(command), target: target.record_key,
+      received: target.received, purposeEnded: true, evidence: "unconfirmed" } };
+    const preloader = path.join(scratch(), "fault.cjs");
+    fs.writeFileSync(preloader, `
+      const { StatementSync } = require("node:sqlite");
+      const run = StatementSync.prototype.run;
+      StatementSync.prototype.run = function (...args) {
+        const result = run.apply(this, args);
+        if (args.includes("erased-unconfirmed")) {
+          if (process.env.CRASH) process.exit(17);
+          throw Error("injected audit fault");
+        }
+        return result;
+      };
+    `);
+    const fault = { NODE_OPTIONS: "--require=" + preloader };
+    if (crash) {
+      const result = require("node:child_process").spawnSync(process.execPath, ["server/retention.mjs", command], {
+        env: { ...env, ...fault, CRASH: "1" }, input: JSON.stringify(input), encoding: "utf8",
+      });
+      assert.equal(result.status, 17);
+      assert.equal(result.stdout + result.stderr, "");
+      const evidence = [data, audit, data + "-journal", audit + "-journal"];
+      const hashes = evidence.map(digest);
+      run(command, false, {}, input);
+      run("export", false);
+      await assert.rejects(f.start(false), /reconciliation/);
+      assert.deepEqual(evidence.map(digest), hashes);
+    } else {
+      run(command, false, fault, input);
+      assert.equal(digest(data), env.DATA_SHA256);
+      const last = inspect(audit, db => db.prepare("SELECT * FROM events ORDER BY seq DESC LIMIT 1").get());
+      assert.equal(last.task, command);
+      assert.equal(last.outcome, "start");
+      env.AUDIT_SHA256 = digest(audit);
+      env.AUDIT_LAST_SEQ = String(last.seq);
+      run("export", false, {}, { approval: approval("export") });
+      run(command, false, {}, { ...input, approval: { ...input.approval, ...approval(command) } });
+      await assert.rejects(f.start(false), /reconciliation/);
+      assert.equal(digest(audit), env.AUDIT_SHA256);
+    }
+  });
+}

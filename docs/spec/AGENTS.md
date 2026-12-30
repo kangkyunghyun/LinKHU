@@ -140,6 +140,7 @@ LinKHU 스펙 세트를 읽고 고칠 때 필요한 문서와 코드 위치, 작
 | 전용 저장소 초기화 | `node server/start.mjs init` | 전용 사용자와 비어 있는 신청·감사 경로에서 최초 한 번만 실행 |
 | 전용 저장소 확인 | `node server/start.mjs check` | 최신 파일 두 개와 정의, 무결성 검사. 확인 이력을 남기고 신청 내용은 출력하지 않음 |
 | 운영자 기록 인계 | `node server/retention.mjs <export 또는 next>` | 정상 종료 후 [인계 조건](7-4-DEPLOYMENT.md#7-4-9-홍보-운영)을 확인하고 한 번에 한 동작만 실행 |
+| 미결 단건 파기 | `node server/retention.mjs erase-unsettled` | 전용 서버를 정상 종료하고 전체 정지한 한 건의 목적 종료와 별도 승인을 보호된 표준 입력으로 대조함 |
 | 운영자 기록 보관 | `node server/retention.mjs <init-archive 또는 receive 또는 purge>` | 별도 보관처에서만 최초 준비, 수납, 기한 파기를 각각 실행 |
 | 전용 단건 처리 | `node server/start.mjs <publication 또는 stopped 또는 erase>` | 서버 중단 후 표준 입력으로 한 건의 `id`와 `received`를 JSON으로 받음 |
 | 전용 서버 실행 | `node server/start.mjs serve` | [7-4-9](7-4-DEPLOYMENT.md#7-4-9-홍보-운영)의 조건 확인 후 전용 서버에서만 실행 |

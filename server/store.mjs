@@ -24,7 +24,7 @@ export function definitions(db, name = "main") {
   return JSON.stringify(db.prepare("SELECT sql FROM " + name + ".sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*' ORDER BY name").all());
 }
 
-function transaction(db, work) {
+export function transaction(db, work) {
   db.exec("BEGIN IMMEDIATE");
   try {
     const result = work();

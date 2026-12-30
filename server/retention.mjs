@@ -1,8 +1,9 @@
 // Offline only. Approval and custody belong to an independent, current register.
 import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { auditSchema, privateFile, recorder, storage } from "./audit.mjs";
-import { definitions, verify, verifyAudit } from "./store.mjs";
+import { definitions, openStore, transaction, verify, verifyAudit } from "./store.mjs";
 
 const env = process.env;
 const archiveSchema = `CREATE TABLE retained (
@@ -139,6 +140,60 @@ function prepareNext(data, audit, generation) {
   }
 }
 
+// The independent register supplies one protected input per action. A local
+// status or the age of a claim cannot establish that the sender has drained.
+function unsettled(data) {
+  return data.prepare(`SELECT count(*) FILTER (WHERE state='sending') sending,
+    count(*) FILTER (WHERE state='unknown') unknown FROM notifications`).get();
+}
+
+function authorize(action, generation, last) {
+  requireMatch(!process.stdin.isTTY);
+  const input = JSON.parse(readFileSync(0, "utf8"));
+  const a = input.approval;
+  requireMatch(a.action === action && a.data === env.DATA_SHA256 && a.audit === env.AUDIT_SHA256
+    && a.generation === generation && a.last === last
+    && a.cleanShutdown === true && a.drained === true && a.isolated === true && a.exclusive === true
+    && a.reconciled === true && a.authorized === true);
+  return input;
+}
+
+function eraseUnsettled(generation) {
+  const last = checkedNumber(env.AUDIT_LAST_SEQ);
+  const { id, received, approval } = authorize("erase-unsettled", generation, last);
+  requireMatch(typeof id === "string" && /^[a-f0-9]{64}$/.test(id) && Number.isSafeInteger(received)
+    && approval.received === received && approval.purposeEnded === true
+    && typeof approval.target === "string" && /^[a-f0-9]{32}$/.test(approval.target)
+    && ["unconfirmed", "documented"].includes(approval.evidence));
+  const store = openStore(env.DATA_DIR, false, { ...env, COMMAND: "check" });
+  const { db } = store;
+  try {
+    // Opening the approved pair added exactly the two verification events.
+    requireMatch(db.prepare("SELECT max(seq) last FROM audit.events").get().last === last + 2);
+    const record = recorder(db, store.ensureReady, env).begin("erase-unsettled");
+    let removed;
+    try {
+      const { sending, unknown } = unsettled(db);
+      requireMatch(approval.sending === sending && approval.unknown === unknown);
+      removed = transaction(db, () => {
+        const result = db.prepare(`DELETE FROM applications WHERE id=? AND received=? AND restriction='stopped'
+          AND EXISTS (SELECT 1 FROM originals WHERE id=applications.id AND record_key=?)
+          AND EXISTS (SELECT 1 FROM notifications WHERE application=applications.id AND state IN ('sending','unknown'))`)
+          .run(id, received, approval.target);
+        if (!result.changes) record("unchanged");
+        else record("erased-" + approval.evidence, [approval.target]);
+        return result.changes;
+      });
+    } catch {
+      record("error");
+      throw Error();
+    }
+    requireMatch(removed === 1);
+  } finally {
+    db.close();
+  }
+}
+
 function run(command) {
   process.umask(0o077);
   requireMatch(process.argv.length === 3);
@@ -146,14 +201,19 @@ function run(command) {
   const generation = checkedNumber(env.AUDIT_GENERATION);
   requireMatch(generation < 2147483647);
   if (command === "receive") return receive(generation);
+  if (command === "erase-unsettled") return eraseUnsettled(generation);
   requireMatch(command === "export" || command === "next");
   const dirs = [env.DATA_DIR, env.AUDIT_DIR, env.HANDOFF_DIR];
   if (command === "next") dirs.push(env.NEXT_AUDIT_DIR);
   separate(...dirs);
   const { paths, check } = storage(env.DATA_DIR, false, env);
   locked(paths[0], true, check, data => locked(paths[1], true, check, audit => {
-    current(audit, generation);
-    requireMatch(!data.prepare("SELECT 1 FROM notifications WHERE state IN ('sending','unknown') LIMIT 1").get());
+    const last = current(audit, generation);
+    const { sending, unknown } = unsettled(data);
+    if (sending || unknown) {
+      const { approval } = authorize(command, generation, last);
+      requireMatch(approval.sending === sending && approval.unknown === unknown);
+    }
     if (command === "next") return prepareNext(data, audit, generation);
     verify(data);
     const file = join(env.HANDOFF_DIR, "events.sqlite");

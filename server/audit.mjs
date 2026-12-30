@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, existsSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { closeSync, constants, existsSync, lstatSync, openSync, readdirSync, readSync, realpathSync } from "node:fs";
 import { isIP } from "node:net";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 export const auditSchema = `
 CREATE TABLE audit.events (
@@ -41,7 +41,8 @@ function identity(path) {
 
 function requireClean(path) {
   folder(dirname(path));
-  if (["-journal", "-wal", "-shm"].some(suffix => existsSync(path + suffix))) {
+  // Includes rollback, WAL and multi-file super-journals. Never open the original for recovery.
+  if (readdirSync(dirname(path)).some(entry => entry.startsWith(basename(path) + "-"))) {
     throw Error("Offline reconciliation required");
   }
 }
@@ -134,6 +135,9 @@ function validOperation(rows) {
   switch (task) {
     case "init": case "serve": case "check":
       return pair && first.seq + 1 === rows[1].seq && !keys.length && outcome === "verified" && (task !== "init" || first.seq === 1);
+    case "erase-unsettled":
+      return pair && (["erased-unconfirmed", "erased-documented"].includes(outcome) ? keys.length === 1
+        : ["unchanged", "error"].includes(outcome) && !keys.length);
     case "publication": case "stopped": case "erase":
       return pair && (outcome === "changed" ? keys.length === 1 : outcome === "invalid" ? !keys.length
         : ["unchanged", "error"].includes(outcome) && keys.length <= 1);
