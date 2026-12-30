@@ -159,7 +159,8 @@ test("direct pages and APIs isolate the two allowed origins and limit only the s
   assert.match(adminPage.headers.get("Content-Security-Policy"), /connect-src 'self'/);
   assert.equal(adminPage.headers.get("Access-Control-Allow-Origin"), null);
   const html = await adminPage.text();
-  assert.match(html, /data-direct/);
+  assert.match(html, /<html lang="ko" data-direct>/);
+  assert.match(html, /id="rights-queue"/);
   for (const [, src] of html.matchAll(/<(?:link|script|img) [^>]*(?:src|href)="([^"]+)"/g)) {
     const asset = new URL(src, origin + route);
     assert.equal(asset.origin, origin);

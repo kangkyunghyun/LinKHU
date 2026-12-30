@@ -7,7 +7,7 @@ const mailStates = {
 const date = (ms = Date.now()) => new Date(ms + 9 * 3600000).toISOString().slice(0, 10);
 const notice = get("notice");
 const desk = get("desk");
-const queue = get("queue");
+const queue = get("rights-queue");
 const rightsLogin = get("rights-login");
 if (rightsLogin) rightsLogin.hidden = rightsLogin.disabled = true;
 const login = get("login");
@@ -322,7 +322,8 @@ reject.onsubmit = (event) => {
 };
 
 // Reveal the alternate submitter only after the matching desk and handlers are ready.
-if (rightsLogin && queue && get("rights-desk") && get("applications") && get("rights-list")) {
+if (rightsLogin && queue && document.documentElement.hasAttribute("data-direct")
+  && get("rights-desk") && get("applications") && get("rights-list")) {
   get("rights-list").onclick = () => showRights();
   rightsLogin.type = "submit";
   rightsLogin.disabled = rightsLogin.hidden = false;
