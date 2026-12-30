@@ -1198,38 +1198,75 @@ test("last KST date blocks approval after decoding and preserves rejection, futu
   elements.approve.onsubmit({ preventDefault() {} });
 });
 
-test("a mistaken status link clears the address without looking anything up", () => {
+function statusDocument(direct) {
+  return { documentElement: { hasAttribute: name => name === "data-direct" && direct } };
+}
+
+test("only the direct status page with a valid fragment offers a lookup", async () => {
   const html = fs.readFileSync(path.join(promoteDir, "status/index.html"), "utf8");
-  assert.match(html, /접수일부터 최대 30일간.*더 일찍 종료/);
-  for (const hash of ["#invalid", "#" + "a".repeat(64)]) {
-    const fields = { detail: { replaceChildren() {} } };
-    let path, calls = 0;
-    const window = new EventTarget();
-    require("node:vm").runInNewContext(pageScript("status"), {
-      window, get: id => fields[id] ??= {}, location: { hash, pathname: "/promote/status/" },
-      history: { replaceState(a, b, value) { path = value; } }, api() { calls++; },
-    });
-    assert.equal(path, "/promote/status/");
-    if (hash === "#invalid") assert.equal(fields.lookup.onclick, undefined);
-    window.dispatchEvent(new Event("pagehide"));
-    fields.lookup.onclick?.({ isTrusted: true });
-    assert.equal(calls, 0);
+  assert.doesNotMatch(html, /data-direct|일본/);
+  assert.match(html, /<button id="lookup"[^>]* hidden>/);
+  assert.match(html, /<p id="duration" hidden>접수일부터 최대 30일간.*더 일찍 종료/);
+  const notice = html.match(/<p id="notice" role="status"[^>]*>([^<]+)<\/p>/)[1];
+  assert.match(notice, /안내 메일의 전용 링크에서만/);
+  const valid = "#" + "a".repeat(64);
+  for (const direct of [false, true]) {
+    for (const hash of ["", "#invalid", valid]) {
+      const fields = {
+        notice: { textContent: notice }, lookup: { hidden: true }, duration: { hidden: true },
+        detail: { replaceChildren() {} },
+      };
+      const calls = [];
+      let path;
+      const window = new EventTarget();
+      require("node:vm").runInNewContext(pageScript("status"), {
+        window, document: statusDocument(direct), get: id => fields[id] ??= {},
+        location: { hash, pathname: "/promote/status/" },
+        history: { replaceState(a, b, value) { path = value; } },
+        async api(...args) { calls.push(args); throw 404; },
+      });
+      const eligible = direct && hash === valid;
+      assert.equal(path, "/promote/status/");
+      assert.equal(fields.duration.hidden, !direct);
+      assert.equal(fields.lookup.hidden, !eligible);
+      assert.equal(fields.notice.textContent.includes("일본"), eligible);
+      if (!direct) assert.equal(fields.notice.textContent, notice);
+      if (!eligible) assert.equal(fields.lookup.onclick, undefined);
+      assert.deepEqual(calls, []);
+      fields.lookup.onclick?.({ isTrusted: true });
+      fields.lookup.onclick?.({ isTrusted: true });
+      await new Promise(setImmediate);
+      assert.deepEqual(calls, eligible ? [["status", valid.slice(1)]] : []);
+      if (direct) assert.match(fields.notice.textContent, /만료되었거나 올바르지/);
+      window.dispatchEvent(new Event("pagehide"));
+      fields.lookup.onclick?.({ isTrusted: true });
+      assert.equal(calls.length, Number(eligible));
+      if (!direct) assert.equal(fields.notice.textContent, notice);
+    }
   }
 });
 
 test("leaving status removes details and ignores delayed success or failure on restoration", async () => {
-  for (const timing of ["loaded", "delayed", "failed"]) {
+  for (const timing of ["before", "loaded", "delayed", "failed"]) {
     const fields = { detail: { hidden: true, replaceChildren() { this.cleared = true; } }, notice: {} };
     const window = new EventTarget();
     let calls = 0;
     const pending = Promise.withResolvers();
     const context = {
       window, get: (id) => fields[id] ??= {}, states: { live: "게시 중" },
-      location: { hash: "#" + "a".repeat(64), pathname: "/promote/status/" }, history: { replaceState() {} },
+      document: statusDocument(true), location: { hash: "#" + "a".repeat(64), pathname: "/promote/status/" }, history: { replaceState() {} },
       api: async () => { calls++; return { json: () => pending.promise }; },
     };
     require("node:vm").runInNewContext(pageScript("status"), context);
     assert.equal(calls, 0);
+    if (timing === "before") {
+      window.dispatchEvent(new Event("pagehide"));
+      fields.lookup.onclick({ isTrusted: true });
+      assert.equal(calls, 0);
+      assert.equal(fields.lookup.hidden, true);
+      assert.doesNotMatch(fields.notice.textContent, /일본/);
+      continue;
+    }
     fields.lookup.onclick({ isTrusted: false });
     assert.equal(calls, 0);
     fields.lookup.onclick({ isTrusted: true });
@@ -1589,7 +1626,7 @@ test("ended approval does not imply display", async () => {
   const fields = {};
   const context = {
     window: new EventTarget(), get: id => fields[id] ??= {}, states: { ended: "승인 기간 종료" },
-    location: { hash: "#" + "a".repeat(64), pathname: "/promote/status/" }, history: { replaceState() {} },
+    document: statusDocument(true), location: { hash: "#" + "a".repeat(64), pathname: "/promote/status/" }, history: { replaceState() {} },
     api: async () => ({ json: () => ({ state: "ended", start: today(-2), end: today(-1) }) }),
   };
   require("node:vm").runInNewContext(pageScript("status"), context);

@@ -1,8 +1,10 @@
 import { states, get, api } from "../review.js";
 
-let token = location.hash.slice(1);
+const direct = document.documentElement.hasAttribute("data-direct");
+let token = direct ? location.hash.slice(1) : "";
 history.replaceState(null, "", location.pathname);
 const lookup = get("lookup");
+get("duration").hidden = !direct;
 let active = true;
 window.addEventListener("pagehide", () => {
   active = false;
@@ -10,7 +12,7 @@ window.addEventListener("pagehide", () => {
   lookup.hidden = true;
   get("detail").hidden = true;
   get("detail").replaceChildren();
-  get("notice").textContent = "신청 상태를 보려면 안내 메일의 링크를 다시 열어 주세요.";
+  if (direct) get("notice").textContent = "신청 상태를 보려면 안내 메일의 링크를 다시 열어 주세요.";
 });
 
 async function show(token) {
@@ -39,6 +41,7 @@ function failed(error) {
     : "상태를 불러오지 못했어요. 잠시 뒤 안내 메일의 링크를 다시 열어 주세요.";
 }
 if (/^[a-f0-9]{64}$/.test(token)) {
+  get("notice").textContent = "본인이 신청한 메일의 링크인지 확인해 주세요. 버튼을 누르면 일본 서버에 전용 조회값을 보내 신청 결과를 확인합니다.";
   lookup.hidden = false;
   lookup.onclick = event => {
     if (!event.isTrusted || !active || !token) return;
@@ -47,7 +50,7 @@ if (/^[a-f0-9]{64}$/.test(token)) {
     token = "";
     show(value).catch(failed);
   };
-} else {
+} else if (direct) {
   token = "";
   failed(404);
 }
