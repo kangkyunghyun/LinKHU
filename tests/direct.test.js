@@ -285,13 +285,13 @@ test("direct retries preserve uncertainty, the idempotency key and the hold on e
   await f.start(false);
   assert.equal((await f.call("/applications", application(g))).status, 200);
   assert.equal(attempts.length, 1);
-  assert.equal((await f.admin("/" + id + "/retry/received", "")).status, 502);
+  assert.equal((await f.admin("/" + id + "/retry/received", "1")).status, 502);
   assert.equal(attempts.length, 2);
   assert.deepEqual(attempts[0], attempts[1]);
   const { received, mail } = await (await f.admin("/" + id)).json();
   assert.equal(mail[0].state, "unknown");
   assert.equal(f.store.restrict(id, received, "stopped"), 1);
-  assert.equal((await f.admin("/" + id + "/retry/received", "")).status, 404);
+  assert.equal((await f.admin("/" + id + "/retry/received", "2")).status, 404);
   assert.equal(f.store.erase(id, received), 0);
   assert.equal(attempts.length, 2);
   f.store.db.exec("UPDATE applications SET expires=0");
@@ -812,7 +812,7 @@ for (const failure of ["last record", "during acceptance", "during uncertainty"]
     const { db } = f.store;
     globalThis.fetch.mock.mockImplementationOnce(async () => new Response(null, { status: 422 }));
     const { id } = await (await f.call("/applications", application(await f.generation()))).json();
-    const retry = () => f.admin("/" + id + "/retry/received", "");
+    const retry = () => f.admin("/" + id + "/retry/received", "1");
     assert.equal(db.prepare("SELECT state FROM notifications").get().state, "failed");
     if (failure === "last record") {
       db.exec("CREATE TRIGGER audit.fault BEFORE INSERT ON events WHEN NEW.outcome='204' BEGIN SELECT raise(ABORT,'fault'); END");
@@ -851,8 +851,52 @@ test("decision work can succeed with uncertain mail, retries omit the decision",
   globalThis.fetch.mock.mockImplementationOnce(async () => { throw Error("lost"); });
   assert.equal((await f.admin("/" + id + "/reject", "synthetic")).status, 204);
   assert.equal(f.store.db.prepare("SELECT state FROM notifications WHERE event='rejected'").get().state, "unknown");
-  assert.equal((await f.admin("/" + id + "/retry/rejected", "")).status, 204);
+  assert.equal((await f.admin("/" + id + "/retry/rejected", "1")).status, 204);
   const retry = f.events().filter(e => e.task.startsWith("retry"));
   assert.ok(retry.length > 0 && retry.every(e => e.task === "retry-decision"));
   assert.doesNotMatch(JSON.stringify(retry), /reject|synthetic/);
+});
+
+test("direct retries consume one displayed count per application and notification", async t => {
+  const f = await fixture(t);
+  const generation = await f.generation();
+  const routes = [];
+  for (const title of ["first", "second"]) {
+    const { id } = await (await f.call("/applications", application(generation, { title }))).json();
+    routes.push("/" + id);
+  }
+  f.config.PROMOTIONS_ENABLED = "false";
+  await f.start(false);
+  for (const route of routes) {
+    assert.equal((await f.admin(route + "/review", "")).status, 204);
+    assert.equal((await f.admin(route + "/reject", "internal")).status, 204);
+  }
+  f.config.PROMOTIONS_ENABLED = "true";
+  await f.start(false);
+  const [a, b] = routes;
+  const retry = (route, count) => f.admin(route + "/retry/rejected", count);
+  const remote = globalThis.fetch.mock;
+  const before = remote.callCount();
+  remote.mockImplementationOnce(() => new Response(null, { status: 422 }));
+  assert.equal((await retry(a, "0")).status, 502);
+  assert.equal((await retry(a, "0")).status, 409);
+  assert.equal(remote.callCount(), before + 1);
+  assert.equal((await retry(a, "")).status, 409);
+  assert.equal((await f.admin(a + "/retry/received", "1")).status, 409);
+  assert.equal((await retry(b, "1")).status, 409);
+  assert.equal((await retry(b, "0")).status, 204);
+  assert.equal(remote.callCount(), before + 2);
+  remote.mockImplementationOnce(() => { throw Error("lost"); });
+  const pair = await Promise.all([retry(a, "1"), retry(a, "1")]);
+  assert.deepEqual(pair.map(r => r.status).sort(), [409, 502]);
+  await f.start(false);
+  assert.equal((await retry(a, "1")).status, 409);
+  assert.equal(remote.callCount(), before + 3);
+  const entry = await (await f.admin(a)).json();
+  assert.equal(entry.reason, "internal");
+  assert.deepEqual(entry.mail.find(item => item.event === "rejected"),
+    { event: "rejected", state: "unknown", attempts: 2, retry: true });
+  assert.equal((await retry(a, "2")).status, 204);
+  assert.equal((await retry(a, "3")).status, 409);
+  assert.equal(remote.callCount(), before + 4);
 });

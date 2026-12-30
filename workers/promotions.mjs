@@ -163,7 +163,8 @@ function mailBody(env, row, event) {
 }
 
 // An expired lease also covers a crash after Resend accepted a request.
-async function notify(env, row, event, retry = false) {
+async function notify(env, row, event, expectedAttempts) {
+  const retry = expectedAttempts !== undefined;
   if (!mailEnabled(env)) {
     // No provider request. Preserve previous attempts and the entire retry window for unsent mail.
     if (!retry) await env.DB.prepare(`UPDATE notifications SET state='failed'
@@ -175,8 +176,8 @@ async function notify(env, row, event, retry = false) {
   const mailKey = await digest(encoder.encode(JSON.stringify([row.id, event])));
   const payloadHash = await digest(encoder.encode(body));
   // A rejected retry cannot settle a previous request whose response was lost.
-  const previous = retry ? await env.DB.prepare("SELECT state, attempts FROM notifications WHERE application=? AND event=?")
-    .bind(row.id, event).first() : { state: "pending", attempts: 0 };
+  const previous = retry ? await env.DB.prepare("SELECT state FROM notifications WHERE application=? AND event=? AND attempts=?")
+    .bind(row.id, event, expectedAttempts).first() : { state: "pending" };
   if (!previous) return 409;
   const rejected = ["sending", "unknown"].includes(previous.state) ? "unknown" : "failed";
   const now = Date.now();
@@ -189,7 +190,7 @@ async function notify(env, row, event, retry = false) {
       OR (state='sending' AND last_attempt<=?) OR (state='pending' AND created<=?))))
     AND EXISTS (SELECT 1 FROM applications WHERE id=application AND restriction IN ('none','publication') AND expires>? AND policy=?
       AND (event='received' OR event=applications.state)) RETURNING attempts`)
-    .bind(now, now, payloadHash, row.id, event, previous.state, previous.attempts, payloadHash, now - retryWindow, Number(retry), Number(retry),
+    .bind(now, now, payloadHash, row.id, event, previous.state, expectedAttempts ?? 0, payloadHash, now - retryWindow, Number(retry), Number(retry),
       now - lease, now - lease, now, env.PROMOTIONS_POLICY_DATE).first();
   if (!claim) return 409;
   let permitted;
@@ -546,7 +547,12 @@ async function manage(request, env, match) {
   }
   if (action !== "withdraw" && !currentPolicy(env, row.policy)) return reply(409);
   if (retry) {
-    const status = await notify(env, row, retry, true);
+    const body = await readBody(request, 16);
+    if (!body.ok) return reply(409);
+    const text = await body.text();
+    const attempts = Number(text);
+    if (!Number.isSafeInteger(attempts) || attempts < 0 || String(attempts) !== text) return reply(409);
+    const status = await notify(env, row, retry, attempts);
     return reply(await available(env, id) ? status : 404);
   }
 
