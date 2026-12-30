@@ -180,6 +180,7 @@ async function notify(env, row, event, retry = false) {
   if (!previous) return 409;
   const rejected = ["sending", "unknown"].includes(previous.state) ? "unknown" : "failed";
   const now = Date.now();
+  env.ensureReady?.();
   const claim = await env.DB.prepare(`UPDATE notifications SET state='sending', attempts=attempts+1,
     first_attempt=coalesce(first_attempt, ?), last_attempt=?, payload_hash=?
     WHERE application=? AND event=? AND state=? AND attempts=? AND ((attempts=0 AND first_attempt IS NULL)
@@ -198,12 +199,24 @@ async function notify(env, row, event, retry = false) {
       WHERE a.id=? AND a.restriction IN ('none','publication') AND a.expires>? AND a.policy=?
         AND n.event=? AND (n.event='received' OR n.event=a.state) AND n.state='sending' AND n.attempts=?`)
       .bind(row.id, Date.now(), env.PROMOTIONS_POLICY_DATE, event, claim.attempts).first();
+    env.ensureReady?.();
   } catch {
+    permitted = false;
     refusal = 503;
   }
+  // A committed claim still needs its outcome if the audit store failed mid-flight.
+  // Only these conditional updates may finish an existing attempt without a new action.
+  async function settle(sql, ...args) {
+    try {
+      await env.DB.prepare(sql).bind(...args).run();
+    } catch (error) {
+      if (!env.failure?.aborted || env.DB === env.settlementDB) throw error;
+      await env.settlementDB.prepare(sql).bind(...args).run();
+    }
+  }
   if (!permitted) {
-    await env.DB.prepare(`UPDATE notifications SET state=?
-      WHERE application=? AND event=? AND state='sending' AND attempts=?`).bind(rejected, row.id, event, claim.attempts).run();
+    await settle(`UPDATE notifications SET state=?
+      WHERE application=? AND event=? AND state='sending' AND attempts=?`, rejected, row.id, event, claim.attempts);
     return refusal;
   }
   let state = "unknown";
@@ -232,9 +245,9 @@ async function notify(env, row, event, retry = false) {
   } catch {
     // No response is not evidence of a failed submission. Never log the payload.
   }
-  await env.DB.prepare(`UPDATE notifications SET state=?, provider_id=?, payload_hash=?
-    WHERE application=? AND event=? AND attempts=? AND state='sending'`)
-    .bind(state, providerId, conflict ? null : payloadHash, row.id, event, claim.attempts).run();
+  await settle(`UPDATE notifications SET state=?, provider_id=?, payload_hash=?
+    WHERE application=? AND event=? AND attempts=? AND state='sending'`,
+    state, providerId, conflict ? null : payloadHash, row.id, event, claim.attempts);
   if (conflict) return 409;
   return state === "accepted" ? 204 : 502;
 }

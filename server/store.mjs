@@ -51,12 +51,13 @@ function verify(db) {
   }
 }
 
-function database(db, changed) {
+function database(db, changed, ensureReady) {
   return {
     prepare(sql) {
       const statement = db.prepare(sql);
       // Review decisions and notification claims/settlements each commit with their record.
       function execute(work) {
+        ensureReady?.();
         if (!changed || sql.trimStart().startsWith("SELECT")) return work();
         return transaction(db, () => {
           const result = work();
@@ -144,10 +145,11 @@ export function openStore(dir, initialize = false, config = {}) {
   }
 
   return {
-    db, deny: audit.deny,
+    db, deny: audit.deny, failure: audit.failure, ensureReady: audit.ensureReady,
     DB: database(db),
     async operator(peer, [, id, action, retry], work) {
-      const record = audit.begin(retry ? "retry" : action || (id ? "detail" : "list"), peer);
+      const task = retry ? (retry === "received" ? "retry-receipt" : "retry-decision") : action || (id ? "detail" : "list");
+      const record = audit.begin(task, peer);
       let keys = [];
       try {
         keys = targets(id);
@@ -156,7 +158,7 @@ export function openStore(dir, initialize = false, config = {}) {
           DB: database(db, () => {
             if (!keys.length) throw Error("Missing target");
             record("change", keys);
-          }),
+          }, audit.ensureReady),
           recordList(ids) {
             keys = ids.map(id => key.get(id).record_key);
           },
@@ -170,6 +172,7 @@ export function openStore(dir, initialize = false, config = {}) {
       }
     },
     removeExpired(sql, ...args) {
+      audit.ensureReady();
       return transaction(db, () => {
         const rows = db.prepare("SELECT id, record_key FROM originals JOIN applications USING(id) WHERE expires<=?").all(args[0]);
         const removed = db.prepare(sql + " RETURNING id").all(...args);
@@ -184,6 +187,7 @@ export function openStore(dir, initialize = false, config = {}) {
     },
     APPLICATIONS: {
       save(insert, id, bytes) {
+        audit.ensureReady();
         // No await inside this transaction. Receipt creation belongs to the same INSERT.
         return transaction(db, () => {
           const row = insert.first();
@@ -192,6 +196,7 @@ export function openStore(dir, initialize = false, config = {}) {
         });
       },
       get(id) {
+        audit.ensureReady();
         return db.prepare(`SELECT image FROM originals JOIN applications USING(id)
           WHERE id=? AND expires>? AND restriction!='stopped'`).get(id, Date.now())?.image;
       },

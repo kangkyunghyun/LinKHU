@@ -18,10 +18,13 @@ async function serve(store, config) {
   let stopping = false;
   const timer = setInterval(() => app.expire().catch(() => stop(1)), 60000);
   function stop(code) {
+    if (code && !process.exitCode) {
+      process.exitCode = code;
+      process.stderr.write("Promotion service unavailable.\n");
+    }
     if (stopping) return;
     stopping = true;
     clearInterval(timer);
-    process.exitCode = code;
     // A disconnected socket may still own an in-flight provider request.
     const deadline = setTimeout(() => process.exit(1), 45000);
     const drained = handle.drain();
@@ -31,6 +34,8 @@ async function serve(store, config) {
       clearTimeout(deadline);
     });
   }
+  // Finish registering the current handler before draining its work.
+  store.failure.addEventListener("abort", () => queueMicrotask(() => stop(1)), { once: true });
   process.once("SIGTERM", () => stop(0));
   process.once("SIGINT", () => stop(0));
   server.on("error", () => stop(1));

@@ -65,7 +65,7 @@ export function storage(dir, init, config) {
     paths.forEach((path, i) => {
       const now = identity(path);
       const old = files[i];
-      if (now.dev !== old.dev || now.ino !== old.ino || (startup && now.ctimeNs !== old.ctimeNs)) {
+      if (now.dev !== old.dev || now.ino !== old.ino || (!startup && !now.size) || (startup && now.ctimeNs !== old.ctimeNs)) {
         throw Error("Database replaced");
       }
     });
@@ -74,23 +74,28 @@ export function storage(dir, init, config) {
 }
 
 export function recorder(db, check, config) {
-  let failed = false;
+  const failure = new AbortController();
   const insert = db.prepare(`INSERT INTO audit.events(operation,at,retain_until,actor,peer,task,outcome,targets)
     VALUES (?,unixepoch(),unixepoch('now',?),?,?,?,?,?)`);
   const retention = "+" + config.AUDIT_YEARS + " years";
   const operator = config.OPERATOR_ID;
   const cli = config.CLI_IP;
-  function append(operation, actor, peer, task, outcome, targets) {
-    if (failed) throw Error("Audit stopped");
+  function guard(write) {
+    if (failure.signal.aborted) throw Error("Audit stopped");
     try {
       check();
-      if (insert.run(operation, retention, actor, peer, task, outcome, JSON.stringify(targets)).changes !== 1) throw Error();
+      if (write && write().changes !== 1) throw Error();
     } catch {
-      failed = true;
+      failure.abort();
       throw Error("Audit unavailable");
     }
   }
+  function append(operation, actor, peer, task, outcome, targets) {
+    guard(() => insert.run(operation, retention, actor, peer, task, outcome, JSON.stringify(targets)));
+  }
   return {
+    failure: failure.signal,
+    ensureReady: () => guard(),
     deny(peer, status) {
       append(randomUUID(), null, peer, "auth", String(status), []);
     },

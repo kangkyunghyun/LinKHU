@@ -55,10 +55,12 @@ function run(work) {
   // Invalidate delayed responses, including image decoding, on logout.
   const check = () => { if (current !== session) throw new Error(); };
   let retryMail = false;
+  let retryAccepted = false;
   async function request(path = "", body) {
     check();
     retryMail = path.includes("/retry/");
     const response = await api("admin" + path, body, current.token);
+    if (retryMail && response.status === 204) retryAccepted = true;
     const data = response.status === 204 ? null
       : path.endsWith("/image") ? await response.blob() : await response.json();
     check();
@@ -77,9 +79,12 @@ function run(work) {
       415: "게시용 이미지를 만들 수 없어요. 원본 형식과 크기를 확인해 주세요.",
       404: "신청을 찾을 수 없어요. 목록을 새로고침해 주세요.",
       502: "발송 요청 수락을 확인하지 못했어요. 새로고침하고 발송 이력을 확인해 주세요.",
-      503: retryMail ? "메일을 다시 요청할 수 없어요. 발송 활성화 여부와 API 키, 발신 주소를 확인해 주세요." : null,
     };
-    notice.textContent = errors[error] || "처리 결과를 확인할 수 없어요. 새로고침한 뒤 상태를 확인해 주세요.";
+    notice.textContent = retryAccepted && error !== 401
+      ? "발송 요청은 수락됐지만 이력을 불러오지 못했어요. 다시 발송하지 말고 발송사 기록을 확인해 주세요."
+      : errors[error] || (retryMail
+        ? "처리 결과를 확인할 수 없어요. 다시 발송하기 전에 발송 이력과 발송사 기록을 대조해 주세요."
+        : "처리 결과를 확인할 수 없어요. 새로고침한 뒤 상태를 확인해 주세요.");
     notice.focus();
   }).finally(() => {
     if (current !== session) return;

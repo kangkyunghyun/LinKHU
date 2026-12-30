@@ -297,7 +297,7 @@ test("direct retries preserve uncertainty, the idempotency key and the hold on e
   f.store.db.exec("UPDATE applications SET expires=0");
   await f.app.expire();
   const events = f.events();
-  assert.deepEqual(events.filter(e => e.task === "retry" && /^\d+$/.test(e.outcome)).map(e => e.outcome), ["502", "404"]);
+  assert.deepEqual(events.filter(e => e.task === "retry-receipt" && /^\d+$/.test(e.outcome)).map(e => e.outcome), ["502", "404"]);
   const expiry = events.find(e => e.task === "expire");
   assert.equal(expiry.actor, null);
   assert.equal(expiry.peer, null);
@@ -648,7 +648,11 @@ for (const outcome of ["start", "200", "change", "changed", "removed"]) {
     assert.equal(db.prepare("SELECT state FROM applications").get().state, "received");
     assert.equal(db.prepare("SELECT count(*) n FROM originals").get().n, 1);
     assert.equal(f.mail.length, 1);
-    assert.equal(await f.generation(), g);
+    assert.equal(db.prepare("SELECT generation FROM intake").get().generation, g);
+    assert.equal((await f.call("/intake")).status, 503);
+    assert.equal((await f.call("/applications", application(g))).status, 503);
+    await assert.rejects(f.app.expire());
+    assert.equal(f.mail.length, 1);
     if (["change", "200", "changed"].includes(outcome)) await assert.rejects(f.start(false), /reconciliation/);
   });
 }
@@ -742,4 +746,113 @@ test("an older consistent pair cannot resume after an erase or replay mail again
   assert.notEqual(await f.generation(), generation);
   assert.equal((await f.call("/applications", application(generation))).status, 409);
   assert.equal(f.mail.length, 1);
+});
+
+for (const first of ["admin", "intake", "submit", "expiry"]) {
+  test("a storage fault stays closed after permissions recover, detected by " + first, async t => {
+    const f = await fixture(t);
+    const g = await f.generation();
+    const file = first === "submit" ? path.join(f.dir, "intake.sqlite") : path.join(f.config.AUDIT_DIR, "audit.sqlite");
+    let faults = 0;
+    f.store.failure.addEventListener("abort", () => faults++);
+    fs.chmodSync(file, 0o644);
+    const submit = () => f.call("/applications", application(g));
+    if (first === "expiry") await assert.rejects(f.app.expire());
+    else {
+      const res = await (first === "admin" ? f.admin("") : first === "intake" ? f.call("/intake") : submit());
+      assert.equal(res.status, 503);
+    }
+    fs.chmodSync(file, 0o600);
+    const check = await f.call("/intake");
+    assert.equal(check.status, 503);
+    assert.equal(check.headers.get("Access-Control-Allow-Origin"), formOrigin);
+    assert.equal((await submit()).status, 503);
+    assert.equal((await f.admin("")).status, 503);
+    await assert.rejects(f.app.expire());
+    assert.equal(faults, 1);
+    assert.equal(f.store.db.prepare("SELECT count(*) n FROM applications").get().n, 0);
+    assert.equal(f.mail.length, 0);
+    await f.start(false);
+    assert.equal(await f.generation(), g);
+    assert.equal((await submit()).status, 201);
+    assert.equal(f.mail.length, 1);
+  });
+}
+
+for (const stage of ["save", "claim", "send"]) {
+  test("late audit fault before " + stage + " prevents a provider request", async t => {
+    const f = await fixture(t);
+    const g = await f.generation();
+    const damage = () => fs.chmodSync(path.join(f.config.AUDIT_DIR, "audit.sqlite"), 0o644);
+    if (stage === "send") {
+      const prepare = f.store.DB.prepare;
+      t.mock.method(f.store.DB, "prepare", sql => {
+        if (sql.includes("JOIN notifications n ON n.application=a.id")) damage();
+        return prepare(sql);
+      });
+    } else {
+      const save = f.store.APPLICATIONS.save;
+      t.mock.method(f.store.APPLICATIONS, "save", (...args) => {
+        if (stage === "save") damage();
+        const row = save(...args);
+        if (stage === "claim") damage();
+        return row;
+      });
+    }
+    assert.equal((await f.call("/applications", application(g))).status, 503);
+    assert.equal(f.mail.length, 0);
+    const rows = f.store.db.prepare("SELECT state FROM notifications").all();
+    assert.deepEqual(rows.map(n => n.state), stage === "save" ? [] : [stage === "claim" ? "pending" : "failed"]);
+  });
+}
+
+for (const failure of ["last record", "during acceptance", "during uncertainty"]) {
+  test("a retry keeps the provider outcome on audit failure " + failure, async t => {
+    const f = await fixture(t);
+    const { db } = f.store;
+    globalThis.fetch.mock.mockImplementationOnce(async () => new Response(null, { status: 422 }));
+    const { id } = await (await f.call("/applications", application(await f.generation()))).json();
+    const retry = () => f.admin("/" + id + "/retry/received", "");
+    assert.equal(db.prepare("SELECT state FROM notifications").get().state, "failed");
+    if (failure === "last record") {
+      db.exec("CREATE TRIGGER audit.fault BEFORE INSERT ON events WHEN NEW.outcome='204' BEGIN SELECT raise(ABORT,'fault'); END");
+    } else {
+      const sent = Promise.withResolvers();
+      const finish = Promise.withResolvers();
+      globalThis.fetch.mock.mockImplementationOnce(() => { sent.resolve(); return finish.promise; });
+      const request = retry();
+      await sent.promise;
+      const file = path.join(f.config.AUDIT_DIR, "audit.sqlite");
+      fs.chmodSync(file, 0o644);
+      const status = (await f.call("/intake")).status;
+      fs.chmodSync(file, 0o600);
+      if (failure === "during uncertainty") finish.reject(Error("lost"));
+      else finish.resolve(Response.json({ id: "mock" }));
+      assert.equal(status, 503);
+      assert.equal((await request).status, 503);
+    }
+    if (failure === "last record") assert.equal((await retry()).status, 503);
+    assert.equal((await retry()).status, 503);
+    assert.equal((await f.call("/status", proof(db.prepare("SELECT token FROM applications").get().token))).status, 503);
+    const row = db.prepare("SELECT state, attempts FROM notifications").get();
+    assert.equal(row.state, failure === "during uncertainty" ? "unknown" : "accepted");
+    assert.equal(row.attempts, 2);
+    assert.equal(globalThis.fetch.mock.callCount(), 2);
+    assert.equal(f.events().at(-1).task, "retry-receipt");
+    if (failure === "last record") db.exec("DROP TRIGGER audit.fault");
+    await assert.rejects(f.start(false), /reconciliation/);
+  });
+}
+
+test("decision work can succeed with uncertain mail, retries omit the decision", async t => {
+  const f = await fixture(t);
+  const { id } = await (await f.call("/applications", application(await f.generation()))).json();
+  assert.equal((await f.admin("/" + id + "/review", "")).status, 204);
+  globalThis.fetch.mock.mockImplementationOnce(async () => { throw Error("lost"); });
+  assert.equal((await f.admin("/" + id + "/reject", "synthetic")).status, 204);
+  assert.equal(f.store.db.prepare("SELECT state FROM notifications WHERE event='rejected'").get().state, "unknown");
+  assert.equal((await f.admin("/" + id + "/retry/rejected", "")).status, 204);
+  const retry = f.events().filter(e => e.task.startsWith("retry"));
+  assert.ok(retry.length > 0 && retry.every(e => e.task === "retry-decision"));
+  assert.doesNotMatch(JSON.stringify(retry), /reject|synthetic/);
 });

@@ -3070,3 +3070,29 @@ test("only a string receipt confirms an unchanged submission after a conflict", 
     assert.doesNotMatch(ids.result.textContent, /이전 신청/);
   }
 });
+
+test("mail retry errors ask for reconciliation before any further send", async () => {
+  for (const failure of ["503", "lost", "refresh"]) {
+    let focused;
+    const elements = { approve: { elements: { start: {} } }, reject: { elements: { reason: {} } } };
+    const get = id => elements[id] ??= { focus() { focused = id; } };
+    let posts = 0;
+    const context = {
+      states: {}, get, window: new EventTarget(),
+      async api(path, body) {
+        if (body !== undefined) posts++;
+        if (failure === "503") throw 503;
+        if (failure === "refresh" && body !== undefined) return new Response(null, { status: 204 });
+        throw Error("lost");
+      },
+    };
+    require("node:vm").runInNewContext(pageScript("admin") +
+      '\nsession = {}; selected = { id: "entry" }; change("retry/received");', context);
+    await new Promise(setImmediate);
+    assert.equal(posts, 1);
+    assert.equal(focused, "notice");
+    if (failure === "refresh") assert.match(get("notice").textContent, /요청은 수락됐지만.*다시 발송하지 말고/);
+    else assert.match(get("notice").textContent, /처리 결과를 확인할 수 없어요.*다시 발송하기 전에.*발송 이력과 발송사 기록/);
+    assert.equal(get("desk").inert, false);
+  }
+});

@@ -76,9 +76,10 @@ export async function createApp(store, config, notice = null) {
   const adminIP = clientAddress(config.ADMIN_IP);
   if (origin.protocol !== "https:" || origin.origin !== config.ORIGIN || origin.port || !adminIP
     || !/^[a-f0-9]{64}$/.test(config.ADMIN_TOKEN)) throw Error("Invalid origin or administrator");
-  if (!store.operator || !store.deny || !store.removeExpired) throw Error("Audit required");
+  if (!store.ensureReady || !store.operator || !store.deny || !store.removeExpired) throw Error("Audit required");
   const env = {
-    removeExpired: store.removeExpired, deny: store.deny,
+    removeExpired: store.removeExpired, deny: store.deny, ensureReady: store.ensureReady,
+    settlementDB: store.DB, failure: store.failure,
     DB: store.DB, APPLICATIONS: store.APPLICATIONS, RATE_LIMITER: limiter(), timingSafeEqual,
     DIRECT_ORIGIN: origin.origin, ADMIN_TOKEN: config.ADMIN_TOKEN,
     PROMOTIONS_POLICY_DATE: notice?.origin === origin.origin && notice.date === config.PROMOTIONS_POLICY_DATE ? notice.date : undefined,
@@ -96,7 +97,11 @@ export async function createApp(store, config, notice = null) {
       if (!isIP(peer) || url.origin !== origin.origin) return empty(403);
       if (url.search || url.hash) return empty(404);
       function denied() {
-        store.deny(peer, 403);
+        try {
+          store.deny(peer, 403);
+        } catch {
+          return empty(503);
+        }
         return empty(403);
       }
       if ((path.startsWith("/admin") || path.startsWith("/promote/admin/")) && peer !== adminIP) return denied();
@@ -117,7 +122,14 @@ export async function createApp(store, config, notice = null) {
       }
       request.headers.set("Origin", origin.origin);
       const operator = (ip, match, work) => store.operator(ip, match, refused ? () => empty(refused) : work);
-      const result = fromSite && refused ? empty(refused) : await promotions.fetch(request, { ...env, peer, operator });
+      let result;
+      try {
+        store.ensureReady();
+        result = fromSite && refused ? empty(refused) : await promotions.fetch(request, { ...env, peer, operator });
+        store.ensureReady();
+      } catch {
+        result = empty(503);
+      }
       return new Response(result.body, { status: result.status, headers: {
         ...headers, ...(fromSite ? { "Access-Control-Allow-Origin": formOrigin, Vary: "Origin" } : {}),
         "Content-Type": result.headers.get("Content-Type") || "application/octet-stream",
