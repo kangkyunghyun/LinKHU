@@ -636,7 +636,10 @@ test("private detail, source and decisions require bearer, link and code reveal 
   const result = await (await call("status", proof(token), null)).json();
   assert.equal(result.state, "rejected");
   assert.equal(result.reason, "게시 기준을 충족하지 않았어요.");
-  assert.doesNotMatch(mail[2].text, /<script>|일정|반려|충족/);
+  for (const value of [id.slice(0, 12), confirmation, "<script>", "일정", "반려", "충족"]) {
+    assert.ok(!mail[2].subject.includes(value));
+    assert.ok(!mail[2].text.includes(value));
+  }
   assert.equal((await (await call("status", proof(mail[1].text.split("#v2.").pop()), null)).json()).state, "received");
   delete env.ADMIN_TOKEN;
   assert.equal((await call(detail, undefined, token)).status, 401);
