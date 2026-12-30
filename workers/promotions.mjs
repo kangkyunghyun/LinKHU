@@ -163,7 +163,8 @@ function mailBody(env, row, event) {
 }
 
 // An expired lease also covers a crash after Resend accepted a request.
-async function notify(env, row, event, retry = false) {
+async function notify(env, row, event, expectedAttempts) {
+  const retry = expectedAttempts !== undefined;
   if (!mailEnabled(env)) {
     // No provider request. Preserve previous attempts and the entire retry window for unsent mail.
     if (!retry) await env.DB.prepare(`UPDATE notifications SET state='failed'
@@ -175,11 +176,12 @@ async function notify(env, row, event, retry = false) {
   const mailKey = await digest(encoder.encode(JSON.stringify([row.id, event])));
   const payloadHash = await digest(encoder.encode(body));
   // A rejected retry cannot settle a previous request whose response was lost.
-  const previous = retry ? await env.DB.prepare("SELECT state, attempts FROM notifications WHERE application=? AND event=?")
-    .bind(row.id, event).first() : { state: "pending", attempts: 0 };
+  const previous = retry ? await env.DB.prepare("SELECT state FROM notifications WHERE application=? AND event=? AND attempts=?")
+    .bind(row.id, event, expectedAttempts).first() : { state: "pending" };
   if (!previous) return 409;
   const rejected = ["sending", "unknown"].includes(previous.state) ? "unknown" : "failed";
   const now = Date.now();
+  env.ensureReady?.();
   const claim = await env.DB.prepare(`UPDATE notifications SET state='sending', attempts=attempts+1,
     first_attempt=coalesce(first_attempt, ?), last_attempt=?, payload_hash=?
     WHERE application=? AND event=? AND state=? AND attempts=? AND ((attempts=0 AND first_attempt IS NULL)
@@ -188,7 +190,7 @@ async function notify(env, row, event, retry = false) {
       OR (state='sending' AND last_attempt<=?) OR (state='pending' AND created<=?))))
     AND EXISTS (SELECT 1 FROM applications WHERE id=application AND restriction IN ('none','publication') AND expires>? AND policy=?
       AND (event='received' OR event=applications.state)) RETURNING attempts`)
-    .bind(now, now, payloadHash, row.id, event, previous.state, previous.attempts, payloadHash, now - retryWindow, Number(retry), Number(retry),
+    .bind(now, now, payloadHash, row.id, event, previous.state, expectedAttempts ?? 0, payloadHash, now - retryWindow, Number(retry), Number(retry),
       now - lease, now - lease, now, env.PROMOTIONS_POLICY_DATE).first();
   if (!claim) return 409;
   let permitted;
@@ -198,12 +200,24 @@ async function notify(env, row, event, retry = false) {
       WHERE a.id=? AND a.restriction IN ('none','publication') AND a.expires>? AND a.policy=?
         AND n.event=? AND (n.event='received' OR n.event=a.state) AND n.state='sending' AND n.attempts=?`)
       .bind(row.id, Date.now(), env.PROMOTIONS_POLICY_DATE, event, claim.attempts).first();
+    env.ensureReady?.();
   } catch {
+    permitted = false;
     refusal = 503;
   }
+  // A committed claim still needs its outcome if the audit store failed mid-flight.
+  // Only these conditional updates may finish an existing attempt without a new action.
+  async function settle(sql, ...args) {
+    try {
+      await env.DB.prepare(sql).bind(...args).run();
+    } catch (error) {
+      if (!env.failure?.aborted || env.DB === env.settlementDB) throw error;
+      await env.settlementDB.prepare(sql).bind(...args).run();
+    }
+  }
   if (!permitted) {
-    await env.DB.prepare(`UPDATE notifications SET state=?
-      WHERE application=? AND event=? AND state='sending' AND attempts=?`).bind(rejected, row.id, event, claim.attempts).run();
+    await settle(`UPDATE notifications SET state=?
+      WHERE application=? AND event=? AND state='sending' AND attempts=?`, rejected, row.id, event, claim.attempts);
     return refusal;
   }
   let state = "unknown";
@@ -232,9 +246,9 @@ async function notify(env, row, event, retry = false) {
   } catch {
     // No response is not evidence of a failed submission. Never log the payload.
   }
-  await env.DB.prepare(`UPDATE notifications SET state=?, provider_id=?, payload_hash=?
-    WHERE application=? AND event=? AND attempts=? AND state='sending'`)
-    .bind(state, providerId, conflict ? null : payloadHash, row.id, event, claim.attempts).run();
+  await settle(`UPDATE notifications SET state=?, provider_id=?, payload_hash=?
+    WHERE application=? AND event=? AND attempts=? AND state='sending'`,
+    state, providerId, conflict ? null : payloadHash, row.id, event, claim.attempts);
   if (conflict) return 409;
   return state === "accepted" ? 204 : 502;
 }
@@ -496,7 +510,15 @@ async function detail(env, row) {
 }
 
 async function admin(request, env, match) {
-  if (!authorized(request, env)) return reply(401);
+  if (!authorized(request, env)) {
+    env.deny?.(env.peer, 401);
+    return reply(401);
+  }
+  if (env.operator) return env.operator(env.peer, match, context => manage(request, { ...env, ...context }, match));
+  return manage(request, env, match);
+}
+
+async function manage(request, env, match) {
   const [, id, action, retry] = match;
   const read = !action || action === "image";
   if (request.method !== (read ? "GET" : "POST")) return reply(405);
@@ -507,7 +529,9 @@ async function admin(request, env, match) {
     const { results: current } = await db.prepare(`SELECT id, restriction FROM applications
       WHERE expires>? AND restriction IN ('none','publication')`).bind(Date.now()).all();
     const allowed = new Map(current.map(row => [row.id, row.restriction]));
-    return reply(200, results.filter(row => allowed.has(row.id)).map((row) => {
+    const visibleRows = results.filter(row => allowed.has(row.id));
+    env.recordList?.(visibleRows.map(row => row.id));
+    return reply(200, visibleRows.map((row) => {
       const { policy, ...visible } = row;
       return { ...visible, state: stateOf({ ...row, restriction: allowed.get(row.id) }, env) };
     }));
@@ -523,7 +547,12 @@ async function admin(request, env, match) {
   }
   if (action !== "withdraw" && !currentPolicy(env, row.policy)) return reply(409);
   if (retry) {
-    const status = await notify(env, row, retry, true);
+    const body = await readBody(request, 16);
+    if (!body.ok) return reply(409);
+    const text = await body.text();
+    const attempts = Number(text);
+    if (!Number.isSafeInteger(attempts) || attempts < 0 || String(attempts) !== text) return reply(409);
+    const status = await notify(env, row, retry, attempts);
     return reply(await available(env, id) ? status : 404);
   }
 
@@ -593,9 +622,9 @@ export default {
   async scheduled(controller, env) {
     const now = Date.now();
     // Separate commits keep ordinary expiry independent of a broken rotation.
-    await env.DB.prepare("DELETE FROM applications WHERE expires<=? AND restriction IN ('none','publication')").bind(now).run();
-    await env.DB.prepare(`DELETE FROM applications WHERE expires<=? AND restriction='stopped' AND EXISTS (${readyGeneration})`)
-      .bind(now, rotation).run();
+    const remove = env.removeExpired || ((sql, ...args) => env.DB.prepare(sql).bind(...args).run());
+    await remove("DELETE FROM applications WHERE expires<=? AND restriction IN ('none','publication')", now);
+    await remove(`DELETE FROM applications WHERE expires<=? AND restriction='stopped' AND EXISTS (${readyGeneration})`, now, rotation);
     // A missing or altered trigger skips deletion. Surface that fault to Cron.
     await intakeGeneration(env);
   },

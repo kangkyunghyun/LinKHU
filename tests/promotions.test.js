@@ -636,6 +636,8 @@ test("private detail, source and decisions require bearer, link and code reveal 
   const result = await (await call("status", proof(token), null)).json();
   assert.equal(result.state, "rejected");
   assert.equal(result.reason, "게시 기준을 충족하지 않았어요.");
+  assert.equal(typeof mail[2].subject, "string");
+  assert.equal(typeof mail[2].text, "string");
   for (const value of [id.slice(0, 12), confirmation, "<script>", "일정", "반려", "충족"]) {
     assert.ok(!mail[2].subject.includes(value));
     assert.ok(!mail[2].text.includes(value));
@@ -652,7 +654,7 @@ test("failed decision and lost receipt response survive retry races with stable 
   const path = "admin/" + id;
   const detail = () => call(path).then((r) => r.json());
   assert.equal((await detail()).mail[0].state, "unknown");
-  const retry = () => call(path + "/retry/received", "");
+  const retry = () => call(path + "/retry/received", "1");
   assert.deepEqual((await Promise.all([retry(), retry()])).map((r) => r.status).sort(), [204, 409]);
   assert.equal((await retry()).status, 409);
   const attempts = remote.calls.map(({ arguments: [, opts] }) => [opts.headers["Idempotency-Key"], opts.body]);
@@ -667,13 +669,13 @@ test("failed decision and lost receipt response survive retry races with stable 
   assert.equal((await detail()).mail.find((m) => m.event === "rejected").state, "failed");
   const before = db.prepare("SELECT * FROM notifications WHERE event='rejected'").get();
   env.PROMOTIONS_ENABLED = "false";
-  assert.equal((await call(path + "/retry/rejected", "")).status, 503);
+  assert.equal((await call(path + "/retry/rejected", "1")).status, 503);
   assert.deepEqual(db.prepare("SELECT * FROM notifications WHERE event='rejected'").get(), before);
   env.PROMOTIONS_ENABLED = "true";
   remote.mockImplementationOnce(() => new Response(null, { status: 502 }));
-  assert.equal((await call(path + "/retry/rejected", "")).status, 502);
+  assert.equal((await call(path + "/retry/rejected", "1")).status, 502);
   db.exec("UPDATE notifications SET first_attempt=0 WHERE event='rejected'");
-  assert.equal((await call(path + "/retry/rejected", "")).status, 409);
+  assert.equal((await call(path + "/retry/rejected", "2")).status, 409);
   assert.equal((await detail()).mail.find((m) => m.event === "rejected").retry, false);
   assert.equal(remote.calls.length, 4);
 });
@@ -782,7 +784,7 @@ test("approval serves a public projection to the real popup, withdrawal removes 
   assert.equal((await call(path + "/withdraw", "")).status, 204);
   assert.deepEqual(await (await feed()).json(), []);
   assert.equal((await call(image)).status, 404);
-  assert.equal((await call(path + "/retry/approved", "")).status, 409);
+  assert.equal((await call(path + "/retry/approved", "1")).status, 409);
   assert.equal((await (await call("status", proof(token), null)).json()).state, "withdrawn");
 });
 
@@ -821,14 +823,14 @@ test("stale send leases recover after interruptions without resending accepted m
   const { id } = await (await send(application(), env)).json();
   const path = "admin/" + id;
   db.exec("UPDATE notifications SET state='sending', provider_id=NULL");
-  assert.equal((await call(path + "/retry/received", "")).status, 409);
+  assert.equal((await call(path + "/retry/received", "1")).status, 409);
   db.exec("UPDATE notifications SET last_attempt=last_attempt-61000");
   const entry = await (await call(path)).json();
   assert.equal(entry.mail[0].state, "unknown");
   assert.ok(entry.mail[0].retry);
-  assert.equal((await call(path + "/retry/received", "")).status, 204);
+  assert.equal((await call(path + "/retry/received", "1")).status, 204);
   assert.deepEqual(mail[0], mail[1]);
-  assert.equal((await call(path + "/retry/received", "")).status, 409);
+  assert.equal((await call(path + "/retry/received", "2")).status, 409);
 });
 
 test("private Pages views do not persist credentials, render user HTML or enable analytics", () => {
@@ -840,6 +842,11 @@ test("private Pages views do not persist credentials, render user HTML or enable
     assert.match(html, /name="robots" content="noindex/);
     assert.match(html, /form-action 'none'/);
     assert.doesNotMatch(html + script, /googletagmanager|gtag\(|innerHTML|localStorage|sessionStorage|document.cookie/);
+    if (page === "admin") {
+      assert.match(html, /반려 사유는 내부 기록용.*공통 안내/);
+      assert.match(html, /메일에는 결정과 사유를 넣지 않아요/);
+      assert.doesNotMatch(html + script, /그대로 전달|신청자에게 승인 메일/);
+    }
     if (page === "status") assert.match(script, /history\.replaceState[\s\S]*fetch\(new URL\("\/status", statusOrigin\)/);
   }
   const policy = fs.readFileSync(path.join(__dirname, "../landing/privacy/index.html"), "utf8");
@@ -1117,7 +1124,7 @@ test("disabled or incomplete mail settings consume no attempts and allow recover
   env.APPLICATIONS.put = (...args) => { delete env.RESEND_API_KEY; return put(...args); };
   const { id } = await (await send(application(), env)).json();
   const path = "admin/" + id;
-  const retry = (event) => call(path + "/retry/" + event, "");
+  const retry = (event) => call(path + "/retry/" + event, "0");
   assert.equal((await retry("received")).status, 503);
   env.RESEND_API_KEY = RESEND_API_KEY;
   env.PROMOTIONS_ENABLED = "false";
@@ -1562,7 +1569,7 @@ for (const [stage, count] of [["insert", 1], ["insert", 2], ["insert", 4], ["quo
     assert.equal((await call("admin/" + id + "/image")).status, 200);
     const detail = await (await call("admin/" + id)).json();
     assert.deepEqual(detail.mail, [{ event: "received", state: "accepted", attempts: 1, retry: false }]);
-    assert.equal((await call("admin/" + id + "/retry/received", "")).status, 409);
+    assert.equal((await call("admin/" + id + "/retry/received", "1")).status, 409);
     assert.equal((await send(application(), env)).status, 200);
     if (prior) assert.equal((await send(application({ title: "new" }), env)).status, 429);
     assert.equal(db.prepare("SELECT count(*) n FROM applications").get().n, prior + 1);
@@ -1624,7 +1631,7 @@ test("applicant retries leave attempted receipt mail to the administrator", asyn
     assert.equal((await send(application(fields), env)).status, 200);
     assert.equal(remote.callCount(), count);
     assert.deepEqual((await (await call(path)).json()).mail, [{ event: "received", state, attempts: 1, retry: true }]);
-    assert.equal((await call(path + "/retry/received", "")).status, 204);
+    assert.equal((await call(path + "/retry/received", "1")).status, 204);
     assert.equal(remote.callCount(), count + 1);
     db.prepare("UPDATE notifications SET state='sending' WHERE application=?").run(id);
     assert.equal((await send(application(fields), env)).status, 200);
@@ -1740,11 +1747,11 @@ test("provider conflicts on retry are never reported as accepted", async t => {
   await call(path + "/approve", approval());
   remote.mockImplementation(() => new Response(null, { status: 409 }));
   const results = [];
-  for (const event of ["received", "approved"]) results.push((await call(path + "/retry/" + event, "")).status);
+  for (const event of ["received", "approved"]) results.push((await call(path + "/retry/" + event, "1")).status);
   assert.deepEqual(results, [409, 409]);
   assert.equal(remote.callCount(), 4);
   assert.ok((await (await call(path)).json()).mail.every(item => !item.retry && item.state === "unknown"));
-  assert.equal((await call(path + "/retry/approved", "")).status, 409);
+  assert.equal((await call(path + "/retry/approved", "2")).status, 409);
   assert.equal(remote.callCount(), 4);
 });
 
@@ -1803,7 +1810,7 @@ test("old and missing policy records stay private but remain readable, revocable
     assert.deepEqual(await (await call("promotions")).json(), []);
     assert.equal((await call("promotions/" + public_id + ".png")).status, 404);
     for (const event of ["received", "approved"]) {
-      assert.equal((await call(path + "/retry/" + event, "")).status, 409);
+      assert.equal((await call(path + "/retry/" + event, "1")).status, 409);
     }
     assert.equal((await call(path + "/withdraw", "")).status, 204);
     assert.equal(remote.callCount(), attempts);
@@ -1824,7 +1831,7 @@ test("older attempts without a matching request hash cannot be resent within 23 
   for (const hash of [null, "a".repeat(64)]) {
     db.prepare("UPDATE notifications SET payload_hash=?").run(hash);
     for (const event of ["received", "approved"]) {
-      assert.equal((await call(path + "/retry/" + event, "")).status, 409);
+      assert.equal((await call(path + "/retry/" + event, "1")).status, 409);
     }
     assert.equal(remote.callCount(), 2);
     assert.ok((await (await call(path)).json()).mail.every(item => !item.retry));
@@ -1958,7 +1965,7 @@ test("publication restriction preserves the decision while processing stop block
   assert.equal((await send(application({ title: "four" }), env)).status, 429);
   assert.equal(restrict(row(a.id), "stopped"), 1);
   for (const [suffix, body] of [[""], ["/image"], ["/review", ""], ["/approve", approval()],
-    ["/reject", "test"], ["/withdraw", ""], ["/retry/received", ""], ["/retry/approved", ""]]) {
+    ["/reject", "test"], ["/withdraw", ""], ["/retry/received", "1"], ["/retry/approved", "1"]]) {
     assert.equal((await call(path + suffix, body)).status, 404);
   }
   assert.equal((await own()).status, 404);
@@ -2061,7 +2068,7 @@ test("a stop after a receipt claim prevents sending, including retries", async t
   assert.equal(restrict(row(id), "stopped"), 1);
   pause.resolve();
   assert.equal((await request).status, 409);
-  assert.equal((await call("admin/" + id + "/retry/received", "")).status, 404);
+  assert.equal((await call("admin/" + id + "/retry/received", "1")).status, 404);
   assert.equal(mail.length, 0);
   assert.equal(notices(id)[0].state, "failed");
 });
@@ -2086,7 +2093,7 @@ test("an in-flight provider result survives a stop and cannot be erased or retri
   assert.equal(notices(id).find(n => n.event === "rejected").state, "unknown");
   assert.equal(erase(a), 0);
   assert.equal(generation(), testGeneration);
-  assert.equal((await call("admin/" + id + "/retry/rejected", "")).status, 404);
+  assert.equal((await call("admin/" + id + "/retry/rejected", "1")).status, 404);
   assert.equal(remote.callCount(), 2);
 });
 
@@ -2534,7 +2541,7 @@ test("permission read errors settle only the unsent claim and allow explicit rec
   const response = await send(application(), env);
   assert.equal(response.status, 201);
   const { id } = await response.json();
-  const retry = () => call("admin/" + id + "/retry/received", "");
+  const retry = () => call("admin/" + id + "/retry/received", String(notices(id)[0].attempts));
   assert.equal(notices(id)[0].state, "failed");
   assert.equal((await send(application(), env)).status, 200);
   assert.equal(notices(id)[0].attempts, 1);
@@ -2559,7 +2566,7 @@ test("unknown receipt remains unresolved after a retry rejection or permission r
   const { notices, row, restrict, erase } = restrictionCase(f);
   remote.mockImplementationOnce(() => { throw Error("lost"); });
   const { id } = await (await send(application(), env)).json();
-  const retry = () => call("admin/" + id + "/retry/received", "");
+  const retry = () => call("admin/" + id + "/retry/received", String(notices(id)[0].attempts));
   for (const status of [429, 422]) {
     remote.mockImplementationOnce(() => new Response(null, { status }));
     assert.equal((await retry()).status, 502);
@@ -2691,7 +2698,7 @@ test("lost acceptance write survives a rejected retry and a superseded claim", a
   assert.equal(remote.callCount(), 1);
   env.DB.prepare = prepare;
   db.exec("UPDATE notifications SET last_attempt=last_attempt-61000");
-  const retry = () => call("admin/" + id + "/retry/received", "");
+  const retry = () => call("admin/" + id + "/retry/received", String(notices(id)[0].attempts));
   remote.mockImplementationOnce(() => new Response(null, { status: 429 }));
   assert.equal((await retry()).status, 502);
   assert.equal(notices(id)[0].state, "unknown");
@@ -3067,4 +3074,198 @@ test("only a string receipt confirms an unchanged submission after a conflict", 
     assert.match(ids.result.textContent, /접수 번호 a{12} /);
     assert.doesNotMatch(ids.result.textContent, /이전 신청/);
   }
+});
+
+function retryDesk(api, confirmRetry = false) {
+  let confirmations = 0;
+  const window = new EventTarget();
+  const element = () => ({
+    children: [], append(...items) { this.children.push(...items); },
+    replaceChildren(...items) { this.children = items; },
+    contains(button) { return this.children.some(line => line.children.includes(button)); },
+    focus() { this.focused = true; }, reset() {}, removeAttribute() {}, setAttribute() {},
+    querySelectorAll: () => [], querySelector: () => ({}),
+  });
+  const fields = {};
+  const get = id => fields[id] ??= element();
+  get("approve").elements = { start: {}, end: {} };
+  get("reject").elements = { reason: { setCustomValidity() {} } };
+  require("node:vm").runInNewContext(pageScript("admin"), {
+    window, get, api, states: {}, document: { createElement: element },
+    confirm() { confirmations++; return confirmRetry; },
+  });
+  return {
+    get, window, confirmations: () => confirmations,
+    login: () => get("login").onsubmit({ preventDefault() {} }),
+    retry: () => get("mail").children.find(line => line.children.length)?.children[0],
+  };
+}
+
+test("retry controls require a fresh detail after a send or a failed list refresh", async () => {
+  for (const failure of [502, 503, "lost", "list", "detail", "unauthorized", "mismatch"]) {
+    let posts = 0;
+    let failRefresh = false;
+    const entry = { id: "a", state: "rejected", expires: Date.now() + day };
+    const ui = retryDesk(async (path, body) => {
+      if (body !== undefined) {
+        posts++;
+        if (failure === "lost") throw new Error("lost");
+        if (typeof failure === "number") throw failure;
+        return new Response(null, { status: 204 });
+      }
+      if (path.endsWith("/image")) throw 404;
+      if (path === "admin") {
+        if (failRefresh || (posts && failure === "list")) throw 503;
+        return Response.json([entry]);
+      }
+      if (posts && failure === "unauthorized") throw 401;
+      if (posts && failure === "detail") throw 503;
+      if (posts && failure === "mismatch") return Response.json({ ...entry, id: "b", mail: [] });
+      return Response.json({ ...entry, mail: [
+        { event: "rejected", state: posts ? "unknown" : "failed", attempts: posts, retry: true },
+      ] });
+    });
+    const { get } = ui;
+    ui.login();
+    await new Promise(setImmediate);
+    get("list").children[0].onclick();
+    await new Promise(setImmediate);
+    const old = ui.retry();
+    old.onclick();
+    old.onclick();
+    assert.equal(get("mail").children.length, 0);
+    await new Promise(setImmediate);
+    old.onclick();
+    assert.equal(posts, 1);
+    assert.equal(ui.retry(), undefined);
+    assert.equal(ui.confirmations(), 0);
+    assert.equal(get("notice").focused, true);
+    if (failure !== "unauthorized") assert.equal(get("desk").inert, false);
+    if (failure === "unauthorized") {
+      assert.equal(get("desk").hidden, true);
+      assert.equal(get("login").hidden, false);
+      assert.equal(get("list").children.length + get("facts").children.length, 0);
+      assert.match(get("notice").textContent, /다시 발송하지 말고.*로그인/);
+    } else if (["list", "detail", "mismatch"].includes(failure)) {
+      assert.match(get("notice").textContent, /요청은 수락됐지만.*다시 발송하지 말고/);
+    } else {
+      assert.match(get("notice").textContent, failure === 502
+        ? /수락을 확인하지 못했어요.*발송 이력과 발송사 기록/
+        : /처리 결과를 확인할 수 없어요.*다시 발송하기 전에.*발송 이력과 발송사 기록/);
+      get("list").children[0].onclick();
+      await new Promise(setImmediate);
+      const fresh = ui.retry();
+      fresh.onclick();
+      assert.equal(ui.confirmations(), 1);
+      failRefresh = true;
+      get("refresh").onclick();
+      await new Promise(setImmediate);
+      fresh.onclick();
+      assert.equal(ui.confirmations(), 1);
+      assert.equal(ui.retry(), undefined);
+      assert.equal(posts, 1);
+    }
+  }
+});
+
+test("late retry controls cannot replace another application after re-login", async () => {
+  const late = Promise.withResolvers();
+  const rows = ["a", "b"].map(id => ({ id, title: id, state: "rejected", expires: Date.now() + day }));
+  let posts = 0;
+  const ui = retryDesk(async (path, body) => {
+    if (body !== undefined) { posts++; return late.promise; }
+    if (path === "admin") return Response.json(rows);
+    if (path.endsWith("/image")) throw 404;
+    return Response.json({ ...rows.find(row => path === "admin/" + row.id),
+      mail: [{ event: "rejected", attempts: 0, state: "failed", retry: true }] });
+  });
+  async function select(index) {
+    ui.login();
+    await new Promise(setImmediate);
+    ui.get("list").children[index].onclick();
+    await new Promise(setImmediate);
+  }
+  await select(0);
+  const old = ui.retry();
+  old.onclick();
+  ui.window.dispatchEvent(new Event("pagehide"));
+  await select(1);
+  const current = ui.retry();
+  assert.ok(current);
+  late.resolve(new Response(null, { status: 204 }));
+  await new Promise(setImmediate);
+  old.onclick();
+  assert.equal(posts, 1);
+  assert.equal(ui.get("title").textContent, "b");
+  assert.equal(ui.retry(), current);
+});
+
+test("two admin screens can claim only the attempt each actually displayed", async t => {
+  const { env, call, remote } = await fixture(t);
+  const { id } = await (await send(application(), env)).json();
+  const route = "admin/" + id;
+  await call(route + "/review", "");
+  env.PROMOTIONS_ENABLED = "false";
+  assert.equal((await call(route + "/reject", "internal")).status, 204);
+  env.PROMOTIONS_ENABLED = "true";
+  const before = remote.callCount();
+  for (const body of [null, "", "-1", "00", " 0", "0.0", "0\n", "1", "0".repeat(17)]) {
+    assert.equal((await call(route + "/retry/rejected", body)).status, 409);
+  }
+  assert.equal(remote.callCount(), before);
+
+  const posts = [];
+  const reading = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  function screen(delay) {
+    return retryDesk(async (path, body) => {
+      const response = await call(path, body);
+      if (path === route && delay) {
+        reading.resolve();
+        await release.promise;
+      }
+      if (body !== undefined) posts.push([body, response.status]);
+      if (!response.ok) throw response.status;
+      return response;
+    }, true);
+  }
+  async function act(ui, action, focus) {
+    const done = Promise.withResolvers();
+    ui.get(focus).focus = done.resolve;
+    action();
+    await done.promise;
+  }
+  const a = screen(false);
+  const b = screen(true);
+  const select = ui => act(ui, ui.get("list").children[0].onclick, "title");
+  const retry = ui => act(ui, ui.retry().onclick, "notice");
+  await act(a, a.login, "filter");
+  await act(b, b.login, "filter");
+  await select(a);
+  const delayed = select(b);
+  await reading.promise;
+  remote.mockImplementationOnce(() => new Response(null, { status: 422 }));
+  await retry(a);
+  release.resolve();
+  await delayed;
+  await retry(b);
+  assert.equal(remote.callCount(), before + 1);
+  assert.deepEqual(posts, [["0", 502], ["0", 409]]);
+  assert.match(b.get("notice").textContent, /새로고침.*발송 이력/);
+  assert.equal(a.confirmations() + b.confirmations(), 0);
+
+  await Promise.all([select(a), select(b)]);
+  remote.mockImplementationOnce(() => { throw Error("lost"); });
+  await retry(b);
+  await retry(a);
+  assert.deepEqual(posts.slice(2), [["1", 502], ["1", 409]]);
+  assert.equal(remote.callCount(), before + 2);
+  assert.equal(a.confirmations(), 1);
+  assert.equal(b.confirmations(), 1);
+  await select(a);
+  await act(a, a.retry().onclick, "title");
+  assert.equal(a.retry(), undefined);
+  assert.deepEqual(posts.at(-1), ["2", 204]);
+  assert.equal((await call(route + "/retry/rejected", "3")).status, 409);
+  assert.equal(remote.callCount(), before + 3);
 });

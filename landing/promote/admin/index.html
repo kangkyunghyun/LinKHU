@@ -57,12 +57,13 @@
         </form>
         <form id="reject" hidden>
           <label>반려 사유<input name="reason" required maxlength="300"></label>
-          <p>신청자에게 그대로 전달돼요. 개인정보는 적지 마세요.</p>
+          <p>반려 사유는 내부 기록용이에요. 개인정보는 적지 마세요. 신청자가 상태를 조회하면 공통 안내만 보여요.</p>
           <button class="secondary">반려하기</button>
         </form>
         <button id="withdraw" class="secondary" hidden>승인 철회</button>
         <h3>안내 메일</h3>
-        <p>발송 요청을 수락해도 수신함에 도착하지 않을 수 있어요. 결과가 불분명할 때는 Resend 발송 내역을 먼저 확인해 주세요. 첫 요청 후 23시간 안에만 다시 요청할 수 있어요.</p>
+        <p>검토 결과 안내 메일에는 결정과 사유를 넣지 않아요. 발송 요청 수락은 수신을 보장하지 않아요.</p>
+        <p>한 번이라도 시도했다면 최신 이력과 발송사 기록을 대조해 주세요. 미수락이 확인된 경우에만 첫 시도부터 23시간 안에 다시 요청하세요.</p>
         <div id="mail"></div>
       </article>
     </div>

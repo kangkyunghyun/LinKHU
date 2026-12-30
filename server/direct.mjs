@@ -2,6 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { isIP, isIPv4 } from "node:net";
 import { Readable } from "node:stream";
+import { finished } from "node:stream/promises";
 import promotions, { mailEnabled } from "../workers/promotions.mjs";
 export { openStore } from "./store.mjs";
 
@@ -75,7 +76,10 @@ export async function createApp(store, config, notice = null) {
   const adminIP = clientAddress(config.ADMIN_IP);
   if (origin.protocol !== "https:" || origin.origin !== config.ORIGIN || origin.port || !adminIP
     || !/^[a-f0-9]{64}$/.test(config.ADMIN_TOKEN)) throw Error("Invalid origin or administrator");
+  if (!store.ensureReady || !store.operator || !store.deny || !store.removeExpired) throw Error("Audit required");
   const env = {
+    removeExpired: store.removeExpired, deny: store.deny, ensureReady: store.ensureReady,
+    settlementDB: store.DB, failure: store.failure,
     DB: store.DB, APPLICATIONS: store.APPLICATIONS, RATE_LIMITER: limiter(), timingSafeEqual,
     DIRECT_ORIGIN: origin.origin, ADMIN_TOKEN: config.ADMIN_TOKEN,
     PROMOTIONS_POLICY_DATE: notice?.origin === origin.origin && notice.date === config.PROMOTIONS_POLICY_DATE ? notice.date : undefined,
@@ -87,12 +91,20 @@ export async function createApp(store, config, notice = null) {
   await expire();
   return {
     origin, expire,
-    async handle(request, peer) {
+    async handle(request, peer, refused = 0) {
       const url = new URL(request.url);
       const path = url.pathname;
       if (!isIP(peer) || url.origin !== origin.origin) return empty(403);
       if (url.search || url.hash) return empty(404);
-      if ((path.startsWith("/admin") || path.startsWith("/promote/admin/")) && peer !== adminIP) return empty(403);
+      function denied() {
+        try {
+          store.deny(peer, 403);
+        } catch {
+          return empty(503);
+        }
+        return empty(403);
+      }
+      if ((path.startsWith("/admin") || path.startsWith("/promote/admin/")) && peer !== adminIP) return denied();
       const file = files.get(path);
       if (file && request.method === "GET") return new Response(file.content, { headers: { ...headers, "Content-Type": file.type } });
       if (!["/intake", "/applications", "/status", "/admin"].includes(path) && !path.startsWith("/admin/")) return empty(404);
@@ -106,10 +118,18 @@ export async function createApp(store, config, notice = null) {
         if (request.headers.get("X-LinKHU") !== "1" || !["GET", "POST"].includes(request.method)
           || (site && site !== "same-origin")
           || (source !== origin.origin && !(source === null && request.method === "GET")
-            && !(source === "null" && site === "same-origin"))) return empty(403);
+            && !(source === "null" && site === "same-origin"))) return denied();
       }
       request.headers.set("Origin", origin.origin);
-      const result = await promotions.fetch(request, { ...env, peer });
+      const operator = (ip, match, work) => store.operator(ip, match, refused ? () => empty(refused) : work);
+      let result;
+      try {
+        store.ensureReady();
+        result = fromSite && refused ? empty(refused) : await promotions.fetch(request, { ...env, peer, operator });
+        store.ensureReady();
+      } catch {
+        result = empty(503);
+      }
       return new Response(result.body, { status: result.status, headers: {
         ...headers, ...(fromSite ? { "Access-Control-Allow-Origin": formOrigin, Vary: "Origin" } : {}),
         "Content-Type": result.headers.get("Content-Type") || "application/octet-stream",
@@ -122,6 +142,7 @@ export function listener(app, proxy) {
   if (!internalAddress(proxy)) throw Error("Dedicated ingress required");
   const pending = new Set();
   let stopping = false;
+  let busy = false;
   function handle(req, res) {
     if (stopping) return res.writeHead(503, headers).end();
     const work = respond(req, res);
@@ -135,6 +156,7 @@ export function listener(app, proxy) {
   return handle;
 
   async function respond(req, res) {
+    let acquired = false;
     try {
       const h = req.headers;
       if (h.host !== app.origin.host || req.headersDistinct.host.length !== 1
@@ -150,22 +172,30 @@ export function listener(app, proxy) {
       if (!peer || (h["x-real-ip"] !== undefined && clientAddress(h["x-real-ip"]) !== peer)) {
         return res.writeHead(403, headers).end();
       }
-      if (Number(req.headers["content-length"]) > 2 * 1024 * 1024 + 32768) return res.writeHead(413, headers).end();
+      // Reserve before adapting the body. Refusals cannot consume an applicant quota.
+      const large = req.url === "/applications" || /^\/admin\/[a-f0-9]{64}\/(approve|image)$/.test(req.url);
+      const refused = Number(h["content-length"]) > 2 * 1024 * 1024 + 32768 ? 413 : large && busy ? 503 : 0;
+      if (large && !refused) {
+        busy = true;
+        acquired = true;
+      }
       const allowed = new Headers();
       for (const name of ["origin", "sec-fetch-site", "x-linkhu", "authorization", "content-type", "content-length"]) {
         if (req.headers[name] !== undefined) allowed.set(name, req.headers[name]);
       }
       const request = new Request(app.origin.origin + req.url, {
         method: req.method, headers: allowed,
-        body: req.method === "POST" ? Readable.toWeb(req) : undefined, duplex: "half",
+        body: req.method === "POST" && !refused ? Readable.toWeb(req, { strategy: { highWaterMark: 0 } }) : undefined, duplex: "half",
       });
-      const response = await app.handle(request, peer);
+      const response = await app.handle(request, peer, refused);
       const body = Buffer.from(await response.arrayBuffer());
       res.writeHead(response.status, Object.fromEntries(response.headers)).end(body);
+      if (acquired) await finished(res);
     } catch {
       if (!res.headersSent) res.writeHead(503, headers);
       res.end();
     } finally {
+      if (acquired) busy = false;
       req.resume();
     }
   }

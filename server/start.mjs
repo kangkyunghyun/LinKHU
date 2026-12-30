@@ -18,10 +18,13 @@ async function serve(store, config) {
   let stopping = false;
   const timer = setInterval(() => app.expire().catch(() => stop(1)), 60000);
   function stop(code) {
+    if (code && !process.exitCode) {
+      process.exitCode = code;
+      process.stderr.write("Promotion service unavailable.\n");
+    }
     if (stopping) return;
     stopping = true;
     clearInterval(timer);
-    process.exitCode = code;
     // A disconnected socket may still own an in-flight provider request.
     const deadline = setTimeout(() => process.exit(1), 45000);
     const drained = handle.drain();
@@ -31,6 +34,8 @@ async function serve(store, config) {
       clearTimeout(deadline);
     });
   }
+  // Finish registering the current handler before draining its work.
+  store.failure.addEventListener("abort", () => queueMicrotask(() => stop(1)), { once: true });
   process.once("SIGTERM", () => stop(0));
   process.once("SIGINT", () => stop(0));
   server.on("error", () => stop(1));
@@ -40,14 +45,20 @@ async function serve(store, config) {
 async function run() {
   process.umask(0o077);
   const command = process.argv[2];
-  const store = openStore(process.env.DATA_DIR, command === "init");
+  if (!["serve", "init", "check", "publication", "stopped", "erase"].includes(command)) throw Error();
+  const store = openStore(process.env.DATA_DIR, command === "init", { ...process.env, COMMAND: command });
   try {
     if (command === "serve") return await serve(store, process.env);
     if (command !== "init" && command !== "check") {
-      if (!["publication", "stopped", "erase"].includes(command)) throw Error();
       // The identifier and timestamp never appear in the command line.
-      const { id, received } = JSON.parse(readFileSync(0, "utf8"));
-      if (typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id) || !Number.isSafeInteger(received)) throw Error();
+      let id, received;
+      try {
+        ({ id, received } = JSON.parse(readFileSync(0, "utf8")));
+        if (typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id) || !Number.isSafeInteger(received)) throw Error();
+      } catch {
+        store.invalidInput(command);
+        throw Error();
+      }
       const changed = command === "erase" ? store.erase(id, received) : store.restrict(id, received, command);
       if (changed !== 1) throw Error();
     }

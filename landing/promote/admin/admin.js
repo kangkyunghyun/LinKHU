@@ -55,10 +55,14 @@ function run(work) {
   // Invalidate delayed responses, including image decoding, on logout.
   const check = () => { if (current !== session) throw new Error(); };
   let retryMail = false;
+  let retryAccepted = false;
   async function request(path = "", body) {
     check();
     retryMail = path.includes("/retry/");
+    // Only a fresh detail response can restore retry controls.
+    if (retryMail || !path) get("mail").replaceChildren();
     const response = await api("admin" + path, body, current.token);
+    if (retryMail && response.status === 204) retryAccepted = true;
     const data = response.status === 204 ? null
       : path.endsWith("/image") ? await response.blob() : await response.json();
     check();
@@ -73,13 +77,19 @@ function run(work) {
     const errors = {
       401: "관리자 토큰을 확인해 주세요.",
       400: "게시 기간이나 반려 사유를 확인해 주세요.",
-      409: retryMail ? "재시도할 수 없어요. 새로고침한 뒤 발송 이력과 최초 요청 내용을 대조해 주세요." : "신청 상태가 바뀌었거나 재시도할 수 없어요. 목록을 새로고침해 주세요.",
+      409: retryMail ? "재시도할 수 없어요. 화면을 새로고침한 뒤 신청을 다시 선택해 최신 발송 이력과 발송사 기록을 대조해 주세요." : "신청 상태가 바뀌었거나 재시도할 수 없어요. 목록을 새로고침해 주세요.",
       415: "게시용 이미지를 만들 수 없어요. 원본 형식과 크기를 확인해 주세요.",
       404: "신청을 찾을 수 없어요. 목록을 새로고침해 주세요.",
-      502: "발송 요청 수락을 확인하지 못했어요. 새로고침하고 발송 이력을 확인해 주세요.",
-      503: retryMail ? "메일을 다시 요청할 수 없어요. 발송 활성화 여부와 API 키, 발신 주소를 확인해 주세요." : null,
+      502: "발송 요청 수락을 확인하지 못했어요. 신청을 다시 선택해 발송 이력과 발송사 기록을 대조해 주세요.",
     };
-    notice.textContent = errors[error] || "처리 결과를 확인할 수 없어요. 새로고침한 뒤 상태를 확인해 주세요.";
+    if (retryAccepted) {
+      const next = error === 401 ? "다시 로그인한 뒤 신청을 선택해" : "신청을 다시 선택해";
+      notice.textContent = `발송 요청은 수락됐지만 이력을 불러오지 못했어요. 다시 발송하지 말고 ${next} 발송 이력과 발송사 기록을 대조해 주세요.`;
+    } else {
+      notice.textContent = errors[error] || (retryMail
+        ? "처리 결과를 확인할 수 없어요. 다시 발송하기 전에 해당 신청을 열어 발송 이력과 발송사 기록을 대조해 주세요."
+        : "처리 결과를 확인할 수 없어요. 목록을 새로고침하고 신청을 다시 선택해 주세요.");
+    }
     notice.focus();
   }).finally(() => {
     if (current !== session) return;
@@ -142,15 +152,16 @@ function display(entry) {
   }
   for (const item of entry.mail) {
     const line = document.createElement("p");
-    const result = item.state === "failed" && !item.attempts ? "미발송, 발송 설정을 확인해 주세요" : mailStates[item.state];
+    const result = item.state === "failed" && item.attempts === 0 ? "미발송, 발송 설정을 확인해 주세요" : mailStates[item.state];
     line.textContent = `${states[item.event]} 안내 / ${result} / ${item.attempts}회`;
-    if (item.retry) {
+    if (item.retry && ["failed", "unknown"].includes(item.state) && Number.isSafeInteger(item.attempts) && item.attempts >= 0) {
       const button = document.createElement("button");
       button.className = "secondary";
       button.textContent = states[item.event] + " 안내 재시도";
       button.onclick = () => {
-        if (!item.attempts || confirm("발송사 기록과 최초 요청을 대조했나요? 미수락 건만 같은 내용으로 다시 요청해 주세요.")) {
-          change("retry/" + item.event);
+        if (busy || selected !== entry || !get("mail").contains(button)) return;
+        if (item.attempts === 0 || confirm("발송사 기록과 최초 요청을 대조했나요? 미수락 건만 같은 내용으로 다시 요청해 주세요.")) {
+          change("retry/" + item.event, String(item.attempts));
         }
       };
       line.append(button);
@@ -164,6 +175,7 @@ async function openEntry(id, request, check) {
   clearDetail();
   const entry = await request("/" + id);
   check();
+  if (entry.id !== id) throw new Error();
   display(entry);
   try {
     const blob = await request("/" + id + "/image");
@@ -243,7 +255,7 @@ approve.onsubmit = (event) => {
     get("expired").hidden = false;
     return;
   }
-  if (confirm("표시된 기간으로 승인하고 신청자에게 승인 메일을 보낼까요?")) change("approve", new FormData(approve));
+  if (confirm("표시된 기간으로 승인하고 검토 결과가 준비됐다고 알릴까요?")) change("approve", new FormData(approve));
 };
 reject.elements.reason.oninput = () => reject.elements.reason.setCustomValidity("");
 reject.onsubmit = (event) => {
@@ -252,7 +264,7 @@ reject.onsubmit = (event) => {
   if (!reason.value.trim()) {
     reason.setCustomValidity("반려 사유를 입력해 주세요.");
     reason.reportValidity();
-  } else if (confirm("이 사유로 반려하고 신청자에게 안내 메일을 보낼까요?")) {
+  } else if (confirm("사유를 내부에 기록하고 반려할까요? 메일에는 검토 결과가 준비됐다고만 알려요.")) {
     change("reject", reason.value.trim());
   }
 };
