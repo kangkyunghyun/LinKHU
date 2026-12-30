@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
-import { auditSchema, recorder, storage } from "./audit.mjs";
+import { auditSchema, recorder, storage, verifyHistory } from "./audit.mjs";
 
 const schema = readFileSync(new URL("../workers/promotions.sql", import.meta.url), "utf8") + `
 CREATE TABLE rights_intake (
@@ -20,7 +20,7 @@ CREATE TABLE originals (
   image BLOB NOT NULL CHECK (typeof(image)='blob' AND length(image) BETWEEN 1 AND 2097152)
 );`;
 
-function definitions(db, name = "main") {
+export function definitions(db, name = "main") {
   return JSON.stringify(db.prepare("SELECT sql FROM " + name + ".sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*' ORDER BY name").all());
 }
 
@@ -36,7 +36,7 @@ function transaction(db, work) {
   }
 }
 
-function verify(db) {
+export function verify(db) {
   const expected = new DatabaseSync(":memory:");
   try {
     expected.exec(schema);
@@ -88,20 +88,18 @@ function database(db, changed, ensureReady) {
   };
 }
 
-function verifyAudit(db, initialize) {
+export function verifyAudit(db, generation, name = "main", initialize = false) {
   const expected = new DatabaseSync(":memory:");
   try {
     expected.exec("ATTACH ':memory:' AS audit;" + auditSchema);
-    if ((!initialize && !db.prepare("SELECT 1 FROM audit.events LIMIT 1").get())
-      || db.prepare("PRAGMA audit.journal_mode").get().journal_mode !== "delete"
-      || db.prepare("PRAGMA audit.locking_mode").get().locking_mode !== "exclusive"
-      || db.prepare("PRAGMA main.locking_mode").get().locking_mode !== "exclusive"
-      || definitions(db, "audit") !== definitions(expected, "audit")
-      || db.prepare("PRAGMA audit.quick_check").get().quick_check !== "ok"
-      || db.prepare(`SELECT 1 FROM audit.events e WHERE outcome='start' AND NOT EXISTS
-        (SELECT 1 FROM audit.events r WHERE r.operation=e.operation AND r.outcome NOT IN ('start','target','change')) LIMIT 1`).get()) {
-      throw Error("Audit reconciliation required");
-    }
+    if (!Number.isSafeInteger(generation) || generation < 0 || (initialize && generation !== 0)
+      || db.prepare(`PRAGMA ${name}.user_version`).get().user_version !== generation
+      || db.prepare(`PRAGMA ${name}.journal_mode`).get().journal_mode !== "delete"
+      || definitions(db, name) !== definitions(expected, "audit")
+      || db.prepare(`PRAGMA ${name}.integrity_check`).get().integrity_check !== "ok") throw Error();
+    if (!initialize) return verifyHistory(db, name, generation);
+  } catch {
+    throw Error("Audit reconciliation required");
   } finally {
     expected.close();
   }
@@ -122,7 +120,11 @@ export function openStore(dir, initialize = false, config = {}) {
     check(true);
     if (initialize) db.exec(schema + auditSchema);
     db.exec("COMMIT");
-    verifyAudit(db, initialize);
+    if (db.prepare("PRAGMA audit.locking_mode").get().locking_mode !== "exclusive"
+      || db.prepare("PRAGMA main.locking_mode").get().locking_mode !== "exclusive") throw Error("Exclusive access required");
+    const generation = config.AUDIT_GENERATION ?? "0";
+    if (String(Number(generation)) !== generation) throw Error("Invalid generation");
+    verifyAudit(db, Number(generation), "audit", initialize);
     audit = recorder(db, check, config);
     const record = audit.begin(initialize ? "init" : config.COMMAND === "serve" ? "serve" : "check");
     try {

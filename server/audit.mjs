@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { isIP } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 export const auditSchema = `
 CREATE TABLE audit.events (
@@ -39,36 +39,41 @@ function identity(path) {
   return file;
 }
 
+function requireClean(path) {
+  folder(dirname(path));
+  if (["-journal", "-wal", "-shm"].some(suffix => existsSync(path + suffix))) {
+    throw Error("Offline reconciliation required");
+  }
+}
+
+export function privateFile(path, init, approved) {
+  requireClean(path);
+  if (init) closeSync(openSync(path, "wx", 0o600));
+  const old = identity(path);
+  if (!init && (!old.size || digest(path) !== approved)) throw Error("Unconfirmed database");
+  return (startup = false) => {
+    folder(dirname(path));
+    const now = identity(path);
+    if (now.dev !== old.dev || now.ino !== old.ino || (!startup && !now.size) || (startup && now.ctimeNs !== old.ctimeNs)) {
+      throw Error("Database replaced");
+    }
+  };
+}
+
 // Compare with independently approved, quiescent files. Never auto-pin a restored pair.
 export function storage(dir, init, config) {
   const { AUDIT_DIR: audit, OPERATOR_ID: actor, CLI_IP: peer, AUDIT_YEARS: years } = config;
   if (!/^op-[a-z0-9]{1,32}$/.test(actor) || !isIP(peer) || peer.includes("%") || !["1", "2"].includes(years)
     || !audit || dir === audit || audit.startsWith(dir + "/") || dir.startsWith(audit + "/")) throw Error("Operator configuration required");
-  folder(dir);
-  folder(audit);
   const paths = [join(dir, "intake.sqlite"), join(audit, "audit.sqlite")];
-  const approved = [config.DATA_SHA256, config.AUDIT_SHA256];
-  for (const path of paths) {
-    if ((init && existsSync(path)) || ["-journal", "-wal", "-shm"].some(suffix => existsSync(path + suffix))) {
-      throw Error("Offline reconciliation required");
-    }
+  if (init) {
+    paths.forEach(requireClean);
+    if (paths.some(path => existsSync(path))) throw Error("Already initialized");
   }
-  const files = paths.map((path, i) => {
-    if (init) closeSync(openSync(path, "wx", 0o600));
-    const file = identity(path);
-    if (!init && (!file.size || digest(path) !== approved[i])) throw Error("Unconfirmed database");
-    return file;
-  });
+  const approved = [config.DATA_SHA256, config.AUDIT_SHA256];
+  const guards = paths.map((path, i) => privateFile(path, init, approved[i]));
   function check(startup = false) {
-    folder(dir);
-    folder(audit);
-    paths.forEach((path, i) => {
-      const now = identity(path);
-      const old = files[i];
-      if (now.dev !== old.dev || now.ino !== old.ino || (!startup && !now.size) || (startup && now.ctimeNs !== old.ctimeNs)) {
-        throw Error("Database replaced");
-      }
-    });
+    guards.forEach(guard => guard(startup));
   }
   return { paths, check };
 }
@@ -109,4 +114,75 @@ export function recorder(db, check, config) {
       return record;
     },
   };
+}
+
+function validOperation(rows) {
+  const first = rows[0];
+  const { task, actor, peer } = first;
+  const { outcome, targets } = rows.at(-1);
+  const keys = JSON.parse(targets);
+  if (!Array.isArray(keys) || JSON.stringify(keys) !== targets || new Set(keys).size !== keys.length
+    || !keys.every(key => typeof key === "string" && /^[a-f0-9]{32}$/.test(key))) return false;
+  if (task === "expire") return rows.length === 1 && actor === null && peer === null && outcome === "removed" && keys.length > 0;
+  if (!isIP(peer) || peer.includes("%")) return false;
+  if (task === "auth") return rows.length === 1 && actor === null && !keys.length && ["401", "403"].includes(outcome);
+  if (!/^op-[a-z0-9]{1,32}$/.test(actor) || first.outcome !== "start" || first.targets !== "[]" || rows.length < 2
+    || rows.some((r, i) => r.task !== task || r.actor !== actor || r.peer !== peer
+      || r.years !== first.years || (i && r.at < rows[i - 1].at))) return false;
+
+  const pair = rows.length === 2;
+  switch (task) {
+    case "init": case "serve": case "check":
+      return pair && first.seq + 1 === rows[1].seq && !keys.length && outcome === "verified" && (task !== "init" || first.seq === 1);
+    case "publication": case "stopped": case "erase":
+      return pair && (outcome === "changed" ? keys.length === 1 : outcome === "invalid" ? !keys.length
+        : ["unchanged", "error"].includes(outcome) && keys.length <= 1);
+    case "rights-request": return pair && !keys.length && outcome === "invalid";
+    case "rights-list": return pair && (outcome === "200" ? keys.length <= 20 : !keys.length && ["409", "error"].includes(outcome));
+    case "rights-erase": return pair && (outcome === "204" ? keys.length === 1 : !keys.length && ["404", "error"].includes(outcome));
+    case "list": return pair && (["200", "error"].includes(outcome) || !keys.length && ["405", "413", "503"].includes(outcome));
+  }
+
+  // A decision, a mail claim and its settlement can each commit a change.
+  const read = ["detail", "image"].includes(task);
+  const retry = ["retry-receipt", "retry-decision"].includes(task);
+  if (!read && !retry && !["review", "approve", "reject", "withdraw"].includes(task)) return false;
+  if (!keys.length) return pair && ["404", "405", "413", "503", "error"].includes(outcome);
+  if (keys.length !== 1 || pair || rows.slice(1, -1).some((r, i) =>
+    r.targets !== targets || r.outcome !== (i ? "change" : "target"))) return false;
+  const changes = rows.length - 3;
+  if (changes > (read ? 0 : task === "review" ? 1 : retry ? 2 : 3)) return false;
+  if (["404", "error"].includes(outcome)) return true;
+  if (["405", "413"].includes(outcome)) return !changes;
+  if (outcome === "503") return !changes || retry;
+  if (read) return outcome === "200";
+  if (outcome === "409") return !changes || retry;
+  if (outcome === "400") return !changes && ["approve", "reject"].includes(task);
+  if (outcome === "415") return !changes && task === "approve";
+  return changes > 0 && (outcome === "204" || retry && outcome === "502");
+}
+
+export function verifyHistory(db, name, generation) {
+  const table = name + ".events";
+  const { n, lo, hi } = db.prepare(`SELECT count(*) n,min(seq) lo,max(seq) hi FROM ${table}`).get();
+  const initial = db.prepare(`SELECT task,outcome,operation FROM ${table} ORDER BY seq LIMIT 2`).all();
+  if (lo !== 1 || hi !== n || initial[0].task !== (generation ? "check" : "init")
+    || initial[1]?.operation !== initial[0].operation || initial[1].outcome !== "verified") throw Error("Invalid start");
+  // The operation index orders ties by rowid (seq). Parallel work can finish out of order.
+  let group = [];
+  for (const row of db.prepare(`SELECT *,
+    CASE retain_until WHEN unixepoch(at,'unixepoch','+1 year') THEN 1 WHEN unixepoch(at,'unixepoch','+2 years') THEN 2 END AS years,
+    at>unixepoch() OR retain_until<=unixepoch() OR instr(operation||task||outcome||targets||
+      coalesce(actor,'')||coalesce(peer,''),char(0)) AS invalid
+    FROM ${table} INDEXED BY by_operation ORDER BY operation,seq`).iterate()) {
+    if (group.length && row.operation !== group[0].operation) {
+      if (!validOperation(group)) throw Error("Invalid operation");
+      group = [];
+    }
+    if (group.length >= 6 || !row.years || row.invalid || row.at <= 0
+      || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(row.operation)) throw Error("Invalid event");
+    group.push(row);
+  }
+  if (!validOperation(group)) throw Error("Invalid operation");
+  return n;
 }

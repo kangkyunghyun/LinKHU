@@ -1398,3 +1398,276 @@ test("an edit during a rights check cannot replace the first payload and an unse
   assert.equal(calls, 3);
   assert.equal(s.form.hidden, true);
 });
+
+function offline(t, f) {
+  const { DatabaseSync } = require("node:sqlite");
+  const scratch = () => {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "handoff-")));
+    t.after(() => fs.rmSync(dir, { recursive: true }));
+    return dir;
+  };
+  const env = { NODE_NO_WARNINGS: "1", DATA_DIR: f.dir, AUDIT_DIR: f.config.AUDIT_DIR, CLI_IP: f.config.CLI_IP,
+    OPERATOR_ID: f.config.OPERATOR_ID, AUDIT_YEARS: f.config.AUDIT_YEARS, AUDIT_GENERATION: "0",
+    HANDOFF_DIR: scratch(), ARCHIVE_DIR: scratch(), NEXT_AUDIT_DIR: scratch(), ARCHIVE_NEXT: "0" };
+  const packet = path.join(env.HANDOFF_DIR, "events.sqlite");
+  const archive = path.join(env.ARCHIVE_DIR, "archive.sqlite");
+  const digest = file => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  const run = (command, success = true, overrides = {}) => {
+    const result = require("node:child_process").spawnSync(process.execPath, ["server/retention.mjs", command], {
+      env: { ...env, ...overrides }, encoding: "utf8",
+    });
+    assert.equal(result.stdout, "");
+    assert.equal(result.stderr, success ? "" : "Audit reconciliation required.\n", command);
+    assert.equal(result.status, success ? 0 : 1);
+  };
+  function inspect(file, work) {
+    const db = new DatabaseSync(file);
+    try { return work(db); } finally { db.close(); }
+  }
+  function close() {
+    const rows = f.events();
+    env.AUDIT_LAST_SEQ = String(rows.length);
+    f.store.db.close();
+    f.store = null;
+    const { DATA_SHA256, AUDIT_SHA256 } = f.pin();
+    Object.assign(env, { DATA_SHA256, AUDIT_SHA256 });
+    return rows;
+  }
+  return { env, run, inspect, close, digest, archive, packet, scratch };
+}
+
+test("closed generation preserves only ordered events across receipt and a real first check", async t => {
+  const f = await fixture(t, notice, true, rightsPolicy);
+  f.config.RIGHTS_ENABLED = "true";
+  const g = await f.generation();
+  const { id } = await (await f.call("/applications", application(g))).json();
+  await f.call("/applications", application(g, { title: "다른 신청" }));
+  await f.call("/admin");
+  await f.admin("");
+  await f.admin("/" + id + "/review", "");
+  await f.admin("/" + id + "/reject", "내부 사유");
+  const submit = () => f.call("/rights", JSON.stringify(rightsData(f.store.rightsGeneration())));
+  assert.equal((await submit()).status, 204);
+  const [right] = await (await f.admin("/rights/0")).json();
+  assert.equal((await f.admin("/rights", right.record_key)).status, 204);
+  assert.equal((await submit()).status, 204);
+  await f.start(false);
+  const { env, run, inspect, close, digest, archive, packet, scratch } = offline(t, f);
+  const rows = close();
+  assert.deepEqual(rows.slice(-2).map(r => r.outcome), ["start", "verified"]);
+  assert.equal(JSON.parse(rows.find(r => r.task === "list" && r.outcome === "200").targets).length, 2);
+  run("export", false, { AUDIT_LAST_SEQ: "2" });
+  run("export");
+  run("export", false);
+  env.HANDOFF_SHA256 = digest(packet);
+  assert.deepEqual(inspect(packet, db => db.prepare("SELECT * FROM events ORDER BY seq").all()), rows);
+  assert.ok(!fs.readFileSync(packet).includes("test@example.org"));
+  run("init-archive");
+  run("init-archive", false);
+  env.ARCHIVE_SHA256 = digest(archive);
+  run("receive", false, { HANDOFF_SHA256: "0".repeat(64) });
+  run("receive", false, { ARCHIVE_NEXT: "1" });
+  run("receive");
+  run("receive", false);
+  env.ARCHIVE_SHA256 = digest(archive);
+  env.ARCHIVE_NEXT = "1";
+  run("receive");
+  run("purge");
+  assert.equal(digest(archive), env.ARCHIVE_SHA256);
+  const stored = inspect(archive, db => db.prepare("SELECT * FROM retained ORDER BY seq").all());
+  assert.deepEqual(stored.map(r => ({ ...r })), rows.map(r => ({ generation: 0, ...r })));
+  run("next", false);
+  const release = { data: env.DATA_SHA256, audit: env.AUDIT_SHA256, generation: 0, last: rows.length,
+    received: env.HANDOFF_SHA256, restored: true, authorized: true };
+  for (const key of Object.keys(release)) run("next", false, { AUDIT_RELEASE: JSON.stringify({ ...release, [key]: null }) });
+  env.AUDIT_RELEASE = JSON.stringify(release);
+  run("next");
+  run("next", false);
+  assert.equal(f.pin().AUDIT_SHA256, env.AUDIT_SHA256);
+  assert.equal(f.config.DATA_SHA256, env.DATA_SHA256);
+  const next = path.join(env.NEXT_AUDIT_DIR, "audit.sqlite");
+  const pair = inspect(next, db => db.prepare("SELECT task,outcome FROM events ORDER BY seq").all());
+  assert.deepEqual(pair.map(r => [r.task, r.outcome]), [["check", "start"], ["check", "verified"]]);
+  const { openStore } = await import("../server/store.mjs");
+  const config = { ...f.config, AUDIT_DIR: env.NEXT_AUDIT_DIR, AUDIT_SHA256: digest(next) };
+  assert.throws(() => openStore(f.dir, false, config), /reconciliation/);
+  config.AUDIT_GENERATION = "1";
+  const reopened = openStore(f.dir, false, config);
+  try {
+    assert.equal(reopened.db.prepare("SELECT count(*) n FROM rights_requests").get().n, 1);
+    assert.equal(reopened.db.prepare("SELECT count(*) n FROM notifications WHERE state='accepted'").get().n, 3);
+  } finally { reopened.db.close(); }
+  const newer = { AUDIT_DIR: env.NEXT_AUDIT_DIR, AUDIT_SHA256: digest(next), AUDIT_GENERATION: "1",
+    AUDIT_LAST_SEQ: "4", HANDOFF_DIR: scratch() };
+  run("export", true, newer);
+  newer.HANDOFF_SHA256 = digest(path.join(newer.HANDOFF_DIR, "events.sqlite"));
+  const empty = { ARCHIVE_DIR: scratch(), ARCHIVE_NEXT: "0", ARCHIVE_SHA256: "" };
+  run("init-archive", true, empty);
+  empty.ARCHIVE_SHA256 = digest(path.join(empty.ARCHIVE_DIR, "archive.sqlite"));
+  run("receive", false, { ...newer, ...empty });
+  run("receive", true, newer);
+  env.ARCHIVE_NEXT = "2";
+  env.ARCHIVE_SHA256 = digest(archive);
+  run("receive", false);
+  run("receive", true, newer);
+  assert.equal(inspect(archive, db => db.prepare("SELECT count(*) n FROM retained").get().n), rows.length + 4);
+});
+
+test("resume and export reject malformed histories even with a matching file digest", async t => {
+  const f = await fixture(t);
+  const { openStore } = await import("../server/store.mjs");
+  const { run, close, env, inspect, digest } = offline(t, f);
+  const [start] = close();
+  const file = path.join(env.AUDIT_DIR, "audit.sqlite");
+  const pair = fs.readFileSync(file);
+  const a = JSON.stringify(["a".repeat(32)]);
+  const b = JSON.stringify(["b".repeat(32)]);
+  for (const [task, stages] of [
+    ["check", ["verified"]], ["check", ["verified", "start"]], ["check", ["start"]],
+    ["check", ["start", "verified", "verified"]], ["init", ["start", "verified"]],
+    ["detail", ["start", ["200", a]]], ["detail", ["start", ["target", a], ["200", b]]],
+    ["review", ["start", ["target", a], ["204", a]]],
+    ["review", ["start", ["change", a], ["target", a], ["204", a]]],
+    ["review", ["start", ["target", a], ["change", a], ["change", a], ["204", a]]],
+    ["retry-receipt", ["start", ["target", a], ["502", a]]],
+    ["rights-erase", ["start", "204"]], ["rights-list", ["start", ["200", JSON.stringify(Array(2).fill("a".repeat(32)))]]],
+    ["check", ["start", ["verified", "[]", -1]]], ["check", ["start", ["verified", "[]", 0, 1]]],
+    ["check", ["start", ["verified", "[]", 0, 0, 1]]], ["check", ["start", "verified\0extra"]],
+  ]) {
+    fs.writeFileSync(file, pair);
+    inspect(file, db => {
+      const op = require("node:crypto").randomUUID();
+      stages.forEach((stage, i) => {
+        const [outcome, targets = "[]", shift = 0, extension = 0, gap = 0] = Array.isArray(stage) ? stage : [stage];
+        db.prepare("INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?)").run(i + 3 + gap, op, start.at + shift,
+          start.retain_until + shift + extension, start.actor, start.peer, task, outcome, targets);
+      });
+    });
+    env.AUDIT_LAST_SEQ = String(stages.length + 2);
+    env.AUDIT_SHA256 = digest(file);
+    run("export", false);
+    assert.throws(() => openStore(f.dir, false, f.pin()), /reconciliation/);
+    assert.equal(digest(file), env.AUDIT_SHA256);
+  }
+});
+
+test("offline inspection requires quiescence and reconciled mail, keeps interleaved targets and standalone expiry", async t => {
+  const f = await fixture(t);
+  const { env, run, close, packet, inspect } = offline(t, f);
+  const g = await f.generation();
+  const ids = [];
+  for (const title of ["one", "two"]) ids.push((await (await f.call("/applications", application(g, { title }))).json()).id);
+  let release;
+  const pending = f.store.operator(f.config.ADMIN_IP, ["", ids[0]], () => new Promise(resolve => { release = resolve; }));
+  await f.admin("/" + ids[1] + "/image");
+  release(new Response());
+  await pending;
+  await f.admin("/" + ids[1] + "/review", "");
+  globalThis.fetch.mock.mockImplementationOnce(async () => { throw Error("lost"); });
+  await f.admin("/" + ids[1] + "/reject", "synthetic");
+  close();
+  run("export", false);
+  await f.start(false);
+  assert.equal((await f.admin("/" + ids[1] + "/retry/rejected", "1")).status, 204);
+  f.store.db.exec("UPDATE applications SET expires=0");
+  await f.app.expire();
+  const rows = close();
+  assert.equal(JSON.parse(rows.at(-1).targets).length, 2);
+  const file = path.join(env.AUDIT_DIR, "audit.sqlite");
+  inspect(file, db => {
+    db.exec("BEGIN EXCLUSIVE");
+    run("export", false);
+    db.exec("ROLLBACK");
+  });
+  fs.chmodSync(file, 0o644);
+  run("export", false);
+  fs.chmodSync(file, 0o600);
+  fs.writeFileSync(file + "-journal", "interrupted");
+  run("export", false);
+  assert.equal(fs.readFileSync(file + "-journal", "utf8"), "interrupted");
+  fs.unlinkSync(file + "-journal");
+  run("export");
+  assert.deepEqual(inspect(packet, db => db.prepare("SELECT * FROM events ORDER BY seq").all()), rows);
+});
+
+test("receiver rolls back a failed insert, preserves interruption evidence and never restores expired rows", async t => {
+  const f = await fixture(t);
+  const { env, run, inspect, close, archive, packet, digest, scratch } = offline(t, f);
+  close();
+  run("export");
+  env.HANDOFF_SHA256 = digest(packet);
+  run("init-archive");
+  env.ARCHIVE_SHA256 = digest(archive);
+  const preloader = path.join(scratch(), "interrupt.cjs");
+  // Interrupt only this isolated child after its first successful SQLite insert.
+  fs.writeFileSync(preloader, `
+    const { StatementSync } = require("node:sqlite");
+    const run = StatementSync.prototype.run;
+    StatementSync.prototype.run = function (...args) {
+      const result = run.apply(this, args);
+      if (process.env.CRASH) process.exit(17);
+      throw Error("synthetic write failure");
+    };
+  `);
+  const options = { NODE_OPTIONS: "--require=" + preloader };
+  run("receive", false, options);
+  assert.equal(digest(archive), env.ARCHIVE_SHA256);
+  const crash = require("node:child_process").spawnSync(process.execPath, ["server/retention.mjs", "receive"], {
+    env: { ...env, ...options, CRASH: "1" }, encoding: "utf8",
+  });
+  assert.equal(crash.status, 17);
+  assert.equal(crash.stdout + crash.stderr, "");
+  const journal = archive + "-journal";
+  const evidence = digest(journal);
+  run("receive", false);
+  assert.equal(digest(journal), evidence);
+  // Inspect a recovery copy only, leaving the interrupted pair untouched.
+  env.ARCHIVE_DIR = scratch();
+  const recovered = path.join(env.ARCHIVE_DIR, "archive.sqlite");
+  fs.copyFileSync(archive, recovered);
+  fs.copyFileSync(journal, recovered + "-journal");
+  inspect(recovered, db => {
+    assert.equal(db.prepare("SELECT count(*) n FROM retained").get().n, 0);
+    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 0);
+    db.exec("BEGIN EXCLUSIVE; COMMIT");
+  });
+  if (fs.existsSync(recovered + "-journal")) {
+    // A cold journal is still evidence. Use a fresh synthetic receiver for the next exercise.
+    env.ARCHIVE_DIR = scratch();
+    delete env.ARCHIVE_SHA256;
+    run("init-archive");
+  }
+  const live = path.join(env.ARCHIVE_DIR, "archive.sqlite");
+  env.ARCHIVE_SHA256 = digest(live);
+  run("receive");
+  env.ARCHIVE_NEXT = "1";
+  const original = fs.readFileSync(live);
+  for (const sql of ["UPDATE retained SET retain_until=retain_until+1 WHERE seq=2",
+    "UPDATE retained SET peer='192.0.2.1' WHERE seq=1", "DELETE FROM retained WHERE seq=1"]) {
+    inspect(live, db => db.exec(sql));
+    env.ARCHIVE_SHA256 = digest(live);
+    run("receive", false);
+    assert.equal(digest(live), env.ARCHIVE_SHA256);
+    fs.writeFileSync(live, original);
+  }
+  // Give two synthetic events consecutive deadlines. Only the test child has a fixed clock.
+  inspect(live, db => db.exec("UPDATE retained SET retain_until=retain_until+1 WHERE seq=2"));
+  const deadline = inspect(live, db => db.prepare("SELECT min(retain_until) AS due FROM retained").get().due);
+  fs.writeFileSync(preloader, `
+    const { DatabaseSync } = require("node:sqlite");
+    const exec = DatabaseSync.prototype.exec;
+    DatabaseSync.prototype.exec = function (sql) {
+      if (sql.startsWith("DELETE")) this.function("unixepoch", () => Number(process.env.CLOCK));
+      return exec.call(this, sql);
+    };
+  `);
+  for (const delta of [-1, 0, 1]) {
+    env.ARCHIVE_SHA256 = digest(live);
+    run("purge", true, { ...options, CLOCK: String(deadline + delta) });
+    const remaining = inspect(live, db => db.prepare("SELECT seq FROM retained ORDER BY seq").all()).map(r => r.seq);
+    assert.deepEqual(remaining, [1, 2].slice(delta + 1));
+    env.ARCHIVE_SHA256 = digest(live);
+    run("receive", false);
+  }
+  assert.equal(inspect(live, db => db.prepare("SELECT count(*) n FROM retained").get().n), 0);
+});
