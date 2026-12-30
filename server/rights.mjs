@@ -1,6 +1,7 @@
 import { authorized, mailAddress, readBody } from "../workers/promotions.mjs";
 import { effective, kinds, purpose, scopes, sections } from "../landing/promote/rights/policy.mjs";
 
+const SQLITE_FULL = 13;
 const empty = status => new Response(null, { status });
 
 function valid(data, policy) {
@@ -14,8 +15,8 @@ function valid(data, policy) {
     && data.transfer === true;
 }
 
-export async function rights(request, store, peer, limiter, policy, origin) {
-  const active = () => effective(policy) && policy.origin === origin;
+export async function rights(request, store, peer, limiter, policy, origin, enabled) {
+  const active = () => enabled() && effective(policy) && policy.origin === origin;
   if (!active()) return empty(503);
   if (!limiter.limit({ key: request.method + ":" + peer }).success) return empty(429);
   if (request.method === "GET") return Response.json({ generation: store.rightsGeneration(), version: policy.version });
@@ -25,7 +26,14 @@ export async function rights(request, store, peer, limiter, policy, origin) {
   const data = await body.json().catch(() => null);
   if (!active() || !data || data.version !== policy.version || typeof data.generation !== "string") return empty(409);
   if (!valid(data, policy)) return empty(400);
-  return empty(store.receiveRights(data) ? 204 : 409);
+  try {
+    return empty(store.receiveRights(data) ? 204 : 409);
+  } catch (error) {
+    // Only an absent request after a completed rollback is a definite storage refusal.
+    if (error.errcode === SQLITE_FULL && !store.db.isTransaction
+      && !store.db.prepare("SELECT 1 FROM rights_requests WHERE id=?").get(data.id)) return empty(507);
+    throw error;
+  }
 }
 
 export async function manageRights(request, path, env, store, peer, refused) {
@@ -37,13 +45,12 @@ export async function manageRights(request, path, env, store, peer, refused) {
     store.invalidInput("rights-request", peer);
     return empty(refused);
   }
-  const list = path.match(/^\/admin\/rights\/(0|[1-9][0-9]{0,7})$/);
-  if (list && request.method === "GET") return store.manageRights(peer, Number(list[1]));
-  if (path === "/admin/rights" && request.method === "POST") {
+  if (path === "/admin/rights/0" && request.method === "GET") return store.manageRights(peer, "list");
+  if (["/admin/rights", "/admin/rights/next"].includes(path) && request.method === "POST") {
     const body = await readBody(request, 32);
     if (body.ok) {
       const key = await body.text();
-      if (/^[a-f0-9]{32}$/.test(key)) return store.manageRights(peer, undefined, key);
+      if (/^[a-f0-9]{32}$/.test(key)) return store.manageRights(peer, path.endsWith("/next") ? "list" : "erase", key);
     }
   }
   store.invalidInput("rights-request", peer);

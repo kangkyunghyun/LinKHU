@@ -1161,7 +1161,8 @@ test("rights pages record only the rows shown and stale file pairs cannot revive
     assert.equal((await f.call("/rights", body, "192.0.2." + (i + 1))).status, 204);
   }
   const first = await (await f.admin("/rights/0")).json();
-  const second = await (await f.admin("/rights/1")).json();
+  const next = () => f.admin("/rights/next", first.at(-1).record_key);
+  const second = await (await next()).json();
   assert.equal(first.length, 20);
   assert.equal(second.length, 1);
   assert.deepEqual(f.events().filter(row => row.task === "rights-list" && row.outcome === "200")
@@ -1170,6 +1171,11 @@ test("rights pages record only the rows shown and stale file pairs cannot revive
   const audit = path.join(f.config.AUDIT_DIR, "audit.sqlite");
   const pair = [data, audit].map(file => fs.readFileSync(file));
   assert.equal((await f.admin("/rights", first[0].record_key)).status, 204);
+  assert.deepEqual(await (await next()).json(), second);
+  assert.equal((await f.admin("/rights/1")).status, 400);
+  assert.equal((await f.admin("/rights", first.at(-1).record_key)).status, 204);
+  assert.equal((await next()).status, 409);
+  assert.deepEqual((await (await f.admin("/rights/0")).json()).at(-1), second[0]);
   f.store.db.close();
   f.store = null;
   f.pin();
@@ -1198,4 +1204,196 @@ test("rights check and post failures distinguish a refusal from an uncertain rec
     assert.match(screen.ids.result.textContent, failure === "get" ? /보내지 않았어요/
       : failure === 429 ? /한도/ : /확인/);
   }
+});
+
+test("lost rights receipt pins the original selection before any further check", async t => {
+  const f = await fixture(t, null, false, rightsPolicy);
+  f.config.RIGHTS_ENABLED = "true";
+  const calls = [];
+  const s = await rightsScreen(async (_, options) => {
+    calls.push(options.body);
+    const result = await f.call("/rights", options.body);
+    if (calls.length === 2) throw Error("lost");
+    return result;
+  });
+  const consent = () => { s.use.checked = s.use.required; s.japan.checked = true; };
+  s.scope.value = "안내 메일";
+  s.email.value = "fixture@example.org";
+  s.kind.value = "오발송 신고";
+  s.kind.onchange();
+  consent();
+  await s.submit();
+  assert.match(s.ids.result.textContent, /새 탭.*새로고침/);
+  for (const [field, value] of [[s.kind, "삭제"], [s.scope, "전체"], [s.email, "other@example.org"]]) {
+    const original = field.value;
+    field.value = value;
+    s.kind.onchange();
+    consent();
+    await s.submit();
+    assert.equal(calls.length, 2);
+    assert.match(s.ids.result.textContent, /바꾼 내용.*문의/);
+    field.value = original;
+  }
+  s.kind.onchange();
+  consent();
+  await s.submit();
+  assert.deepEqual(calls, [undefined, calls[1], undefined, calls[1]]);
+  assert.equal(s.form.hidden, true);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM rights_requests").get().n, 1);
+  assert.equal(f.mail.length, 0);
+});
+
+test("rights uncertainty survives changed sections, failed checks, refusals and generation changes", async () => {
+  const posts = [];
+  let checks = 0;
+  const s = await rightsScreen(async (_, options) => {
+    if (options.body) {
+      posts.push(options.body);
+      return new Response(null, { status: [503, 429, 409][posts.length - 1] });
+    }
+    if (++checks === 2) throw Error();
+    return Response.json({ version: rightsPolicy.version, generation: (checks === 5 ? "b" : "a").repeat(32) });
+  });
+  s.kind.value = "열람";
+  s.kind.onchange();
+  const [a, b] = s.ids.sections.children.map(label => label.children[0]);
+  a.checked = s.japan.checked = true;
+  await s.submit();
+  b.checked = true;
+  await s.submit();
+  assert.equal(checks, 1);
+  b.checked = false;
+  for (let i = 0; i < 4; i++) {
+    s.japan.checked = true;
+    await s.submit();
+    assert.match(s.ids.result.textContent, /접수 여부/);
+  }
+  assert.equal(posts.length, 3);
+  assert.equal(new Set(posts).size, 1);
+  assert.equal(s.japan.checked, false);
+});
+
+test("rights withdrawal or edits while awaiting the check or receipt cannot confirm new content", async () => {
+  for (const stage of ["check", "post"]) {
+    const gate = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    const calls = [];
+    const s = await rightsScreen(async (_, options) => {
+      calls.push(options.body);
+      if (stage === (options.body ? "post" : "check")) {
+        started.resolve();
+        await gate.promise;
+      }
+      return options.body ? new Response(null, { status: 204 })
+        : Response.json({ version: rightsPolicy.version, generation: "c".repeat(32) });
+    });
+    s.kind.value = "삭제";
+    s.kind.onchange();
+    s.japan.checked = true;
+    const pending = s.submit();
+    await started.promise;
+    await s.submit();
+    s.japan.checked = false;
+    s.form.oninput();
+    s.email.value = "another@example.org";
+    s.email.oninput();
+    gate.resolve();
+    await pending;
+    assert.equal(s.form.hidden, false);
+    assert.match(s.ids.result.textContent, stage === "post" ? /접수 여부/ : /보내지 않았어요/);
+    assert.equal(calls.length, stage === "post" ? 2 : 1);
+  }
+});
+
+test("a definitive first rights refusal releases the request after reconfirmation", async () => {
+  for (const status of [400, 409, 413, 415, 429, 507]) {
+    const posts = [];
+    const s = await rightsScreen(async (_, options) => {
+      if (!options.body) return Response.json({ version: rightsPolicy.version, generation: "a".repeat(32) });
+      posts.push(JSON.parse(options.body));
+      return new Response(null, { status: posts.length === 1 ? status : 204 });
+    });
+    s.kind.value = "삭제";
+    s.kind.onchange();
+    s.japan.checked = true;
+    await s.submit();
+    assert.match(s.ids.result.textContent, /접수되지 않았어요/);
+    assert.equal(s.japan.checked, false);
+    s.kind.value = "정정";
+    s.kind.onchange();
+    s.japan.checked = true;
+    await s.submit();
+    assert.notEqual(posts[0].id, posts[1].id);
+    assert.equal(s.form.hidden, true);
+  }
+});
+
+test("rights closure or shutdown during a body read prevents the insert", async t => {
+  const f = await fixture(t, null, false, rightsPolicy);
+  const { listener } = await import("../server/direct.mjs");
+  for (const drain of [false, true]) {
+    f.config.RIGHTS_ENABLED = "true";
+    const body = JSON.stringify(rightsData(f.store.rightsGeneration()));
+    let writer;
+    const post = f.app.handle(new Request(origin + "/rights", {
+      method: "POST", headers: { Origin: formOrigin, "Content-Type": "text/plain" },
+      body: new ReadableStream({ start(controller) { writer = controller; } }), duplex: "half",
+    }), "192.0.2.11");
+    if (drain) await listener(f.app, "10.42.0.2").drain();
+    else f.config.RIGHTS_ENABLED = "false";
+    writer.enqueue(Buffer.from(body));
+    writer.close();
+    assert.equal((await post).status, 409);
+    assert.equal((await f.call("/rights")).status, 503);
+    assert.equal(f.store.db.prepare("SELECT count(*) n FROM rights_requests").get().n, 0);
+  }
+  f.config.RIGHTS_ENABLED = "false";
+  await f.start(false);
+  assert.equal((await f.call("/rights")).status, 503);
+  assert.equal(f.mail.length, 0);
+});
+
+test("rights readiness does not guarantee capacity and a rolled-back full insert is refused", async t => {
+  const f = await fixture(t, null, false, rightsPolicy);
+  f.config.RIGHTS_ENABLED = "true";
+  const db = f.store.db;
+  db.exec("PRAGMA main.max_page_count=" + db.prepare("PRAGMA main.page_count").get().page_count);
+  for (let i = 0; i < 100; i++) {
+    const ip = "198.51.100." + (i + 1);
+    const check = await f.call("/rights", undefined, ip);
+    assert.equal(check.status, 200);
+    const body = JSON.stringify(rightsData((await check.json()).generation));
+    const post = await f.call("/rights", body, ip);
+    if (post.status === 204) continue;
+    assert.equal(post.status, 507);
+    assert.equal(db.prepare("SELECT count(*) n FROM rights_requests").get().n, i);
+    assert.equal(f.mail.length, 0);
+    return;
+  }
+  assert.fail("expected SQLITE_FULL");
+});
+
+test("an edit during a rights check cannot replace the first payload and an unsent check leaves no retry lock", async () => {
+  const gate = Promise.withResolvers();
+  let calls = 0;
+  const s = await rightsScreen(async (_, options) => {
+    if (++calls === 1) await gate.promise;
+    if (!options.body) return Response.json({ version: rightsPolicy.version, generation: "a".repeat(32) });
+    assert.equal(JSON.parse(options.body).kind, "정정");
+    return new Response(null, { status: 204 });
+  });
+  s.kind.value = "삭제";
+  s.kind.onchange();
+  s.japan.checked = true;
+  const pending = s.submit();
+  s.kind.value = "정정";
+  s.kind.onchange();
+  gate.resolve();
+  await pending;
+  assert.equal(calls, 1);
+  assert.match(s.ids.result.textContent, /보내지 않았어요/);
+  s.japan.checked = true;
+  await s.submit();
+  assert.equal(calls, 3);
+  assert.equal(s.form.hidden, true);
 });

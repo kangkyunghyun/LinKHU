@@ -200,13 +200,18 @@ export function openStore(dir, initialize = false, config = {}) {
           WHERE id=? AND kind=? AND scope=? AND sections=? AND email=? AND version=? AND consent=?`).get(...values);
       });
     },
-    manageRights(peer, page, key) {
-      const record = audit.begin(page === undefined ? "rights-erase" : "rights-list", peer);
+    manageRights(peer, action, key) {
+      const record = audit.begin(action === "list" ? "rights-list" : "rights-erase", peer);
       try {
         return transaction(db, () => {
-          if (page !== undefined) {
+          if (action === "list") {
+            const after = key ? db.prepare("SELECT rowid FROM rights_requests WHERE record_key=?").get(key)?.rowid : 0;
+            if (after === undefined) {
+              record("409");
+              return new Response(null, { status: 409 });
+            }
             const rows = db.prepare(`SELECT record_key,received,kind,scope,sections,email FROM rights_requests
-              ORDER BY rowid LIMIT 20 OFFSET ?`).all(page * 20);
+              WHERE rowid>? ORDER BY rowid LIMIT 20`).all(after);
             record("200", rows.map(row => row.record_key));
             return Response.json(rows);
           }

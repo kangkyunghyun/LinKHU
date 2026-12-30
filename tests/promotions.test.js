@@ -3078,6 +3078,7 @@ test("only a string receipt confirms an unchanged submission after a conflict", 
 
 function retryDesk(api, confirmRetry = false) {
   let confirmations = 0;
+  let prompt;
   const window = new EventTarget();
   const element = () => ({
     children: [], append(...items) { this.children.push(...items); },
@@ -3092,10 +3093,10 @@ function retryDesk(api, confirmRetry = false) {
   get("reject").elements = { reason: { setCustomValidity() {} } };
   require("node:vm").runInNewContext(pageScript("admin"), {
     window, get, api, states: {}, document: { createElement: element },
-    confirm() { confirmations++; return confirmRetry; },
+    confirm(message) { prompt = message; confirmations++; return confirmRetry; },
   });
   return {
-    get, window, confirmations: () => confirmations,
+    get, window, confirmations: () => confirmations, prompt: () => prompt,
     login: () => get("login").onsubmit({ preventDefault() {} }),
     retry: () => get("mail").children.find(line => line.children.length)?.children[0],
   };
@@ -3278,21 +3279,55 @@ test("rights desk reads only requests, confirms disposal and clears the reply ad
     calls.length = 0;
     const desk = retryDesk(async (path, body) => {
       calls.push([path, body]);
-      return body ? new Response(null, { status: 204 }) : Response.json(calls.length === 1 ? [row] : []);
+      return body ? new Response(null, { status: 204 }) : Response.json(calls.length === 1
+        ? [row, { ...row, record_key: "b".repeat(32) }] : []);
     }, proceed);
     desk.get("login").onsubmit({ preventDefault() {}, submitter: { id: "rights-login" } });
     await new Promise(setImmediate);
     const queue = desk.get("queue");
     assert.equal(desk.get("applications").hidden, true);
     assert.equal(queue.focused, true);
-    assert.match(queue.children[1].textContent, /2026-02-24 접수.*2026-03-05까지 안내 점검.*reply@example.org/);
+    const label = "2026-02-24 00:00:00.000 (한국 시각) · 이 목록 1번 · aaaaaaaa";
+    assert.ok(queue.children[1].textContent.startsWith(label));
+    assert.match(queue.children[1].textContent, /접수.*2026-03-05까지 안내 점검.*reply@example.org/);
+    assert.match(queue.children[2].textContent, /2번 · bbbbbbbb/);
     queue.children[1].children[0].onclick();
     await new Promise(setImmediate);
     assert.equal(desk.confirmations(), 1);
+    assert.ok(desk.prompt().startsWith(label));
+    for (const value of [row.email, row.record_key, row.kind]) assert.ok(!desk.prompt().includes(value));
     const list = ["admin/rights/0", undefined];
     assert.deepEqual(calls, proceed ? [list, ["admin/rights", row.record_key], list] : [list]);
     if (proceed) assert.equal(queue.children.length, 1);
     desk.window.dispatchEvent(new Event("pagehide"));
     assert.equal(queue.children.length, 0);
+  }
+});
+
+test("rights navigation never falls back to the application list or silently skips a stale page", async () => {
+  const html = fs.readFileSync(path.join(__dirname, "../landing/promote/admin/index.html"), "utf8");
+  assert.match(html, /<button id="rights-login" type="button" [^>]*hidden disabled>/);
+  for (const failure of [false, 409, "lost"]) {
+    const calls = [];
+    const rows = Array.from({ length: 20 }, (_, n) => ({
+      record_key: n.toString(16).padStart(32, "0"), kind: "삭제", scope: "전체", email: "a@example.org", received: 1,
+    }));
+    const desk = retryDesk(async (route, body) => {
+      calls.push([route, body]);
+      if (calls.length === 1) return Response.json(rows);
+      if (failure) throw failure;
+      return Response.json([]);
+    });
+    const button = desk.get("rights-login");
+    assert.equal(button.hidden || button.disabled, false);
+    desk.get("login").onsubmit({ preventDefault() {}, submitter: { id: "rights-login" } });
+    await new Promise(setImmediate);
+    const queue = desk.get("queue");
+    queue.children.at(-1).onclick();
+    await new Promise(setImmediate);
+    assert.deepEqual(calls, [["admin/rights/0", undefined], ["admin/rights/next", rows.at(-1).record_key]]);
+    const message = failure ? desk.get("notice").textContent : queue.children[0].textContent;
+    assert.match(message, /처음부터/);
+    assert.equal(queue.children.length, failure ? 0 : 1);
   }
 });

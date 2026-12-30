@@ -89,11 +89,14 @@ export async function createApp(store, config, notice = null, rightsPolicy = app
   };
   if (!mailEnabled(env)) env.PROMOTIONS_ENABLED = "false";
   const rightsLimit = limiter();
+  let rightsStopped = false;
+  const rightsOpen = () => !rightsStopped && config.RIGHTS_ENABLED === "true";
   const files = pages();
   const expire = () => promotions.scheduled(null, env);
   await expire();
   return {
     origin, expire,
+    stopRights() { rightsStopped = true; },
     async handle(request, peer, refused = 0) {
       const url = new URL(request.url);
       const path = url.pathname;
@@ -131,8 +134,7 @@ export async function createApp(store, config, notice = null, rightsPolicy = app
         store.ensureReady();
         if (fromSite && refused) result = empty(refused);
         else if (path === "/rights") {
-          const policy = config.RIGHTS_ENABLED === "true" ? rightsPolicy : null;
-          result = await rights(request, store, peer, rightsLimit, policy, origin.origin);
+          result = await rights(request, store, peer, rightsLimit, rightsPolicy, origin.origin, rightsOpen);
         } else if (path.startsWith("/admin/rights")) result = await manageRights(request, path, env, store, peer, refused);
         else result = await promotions.fetch(request, { ...env, peer, operator });
         store.ensureReady();
@@ -160,6 +162,7 @@ export function listener(app, proxy) {
   }
   handle.drain = () => {
     stopping = true;
+    app.stopRights?.();
     return Promise.allSettled(pending);
   };
   return handle;
