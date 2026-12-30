@@ -1,15 +1,16 @@
 import { DatabaseSync } from "node:sqlite";
-import { closeSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync } from "node:fs";
+import { auditSchema, recorder, storage } from "./audit.mjs";
 
 const schema = readFileSync(new URL("../workers/promotions.sql", import.meta.url), "utf8") + `
 CREATE TABLE originals (
   id TEXT PRIMARY KEY NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+  record_key TEXT UNIQUE NOT NULL DEFAULT (lower(hex(randomblob(16)))) CHECK(length(record_key)=32 AND record_key NOT GLOB '*[^0-9a-f]*'),
   image BLOB NOT NULL CHECK (typeof(image)='blob' AND length(image) BETWEEN 1 AND 2097152)
 );`;
 
-function definitions(db) {
-  return JSON.stringify(db.prepare("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*' ORDER BY name").all());
+function definitions(db, name = "main") {
+  return JSON.stringify(db.prepare("SELECT sql FROM " + name + ".sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*' ORDER BY name").all());
 }
 
 function transaction(db, work) {
@@ -50,39 +51,136 @@ function verify(db) {
   }
 }
 
-export function openStore(dir, initialize = false) {
-  const folder = lstatSync(dir);
-  if (!folder.isDirectory() || realpathSync(dir) !== dir || folder.uid !== process.getuid()
-    || (folder.mode & 0o777) !== 0o700) throw Error("Private storage required");
-  const path = join(dir, "intake.sqlite");
-  if (initialize) closeSync(openSync(path, "wx", 0o600));
-  const file = lstatSync(path);
-  if (!file.isFile() || file.nlink !== 1 || file.uid !== folder.uid || (file.mode & 0o777) !== 0o600) {
-    throw Error("Private database required");
-  }
-  const db = new DatabaseSync(path);
+function database(db, changed) {
+  return {
+    prepare(sql) {
+      const statement = db.prepare(sql);
+      // Review decisions and notification claims/settlements each commit with their record.
+      function execute(work) {
+        if (!changed || sql.trimStart().startsWith("SELECT")) return work();
+        return transaction(db, () => {
+          const result = work();
+          if (result && result.changes !== 0) changed();
+          return result;
+        });
+      }
+      return {
+        bind: (...args) => ({
+          first: () => execute(() => statement.get(...args)),
+          all: () => execute(() => ({ results: statement.all(...args) })),
+          run: () => execute(() => statement.run(...args)),
+        }),
+      };
+    },
+  };
+}
+
+function verifyAudit(db, initialize) {
+  const expected = new DatabaseSync(":memory:");
   try {
-    db.exec("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY; PRAGMA journal_mode=DELETE");
-    if (initialize) transaction(db, () => db.exec(schema));
-    verify(db);
+    expected.exec("ATTACH ':memory:' AS audit;" + auditSchema);
+    if ((!initialize && !db.prepare("SELECT 1 FROM audit.events LIMIT 1").get())
+      || db.prepare("PRAGMA audit.journal_mode").get().journal_mode !== "delete"
+      || db.prepare("PRAGMA audit.locking_mode").get().locking_mode !== "exclusive"
+      || db.prepare("PRAGMA main.locking_mode").get().locking_mode !== "exclusive"
+      || definitions(db, "audit") !== definitions(expected, "audit")
+      || db.prepare("PRAGMA audit.quick_check").get().quick_check !== "ok"
+      || db.prepare(`SELECT 1 FROM audit.events e WHERE outcome='start' AND NOT EXISTS
+        (SELECT 1 FROM audit.events r WHERE r.operation=e.operation AND r.outcome NOT IN ('start','target','change')) LIMIT 1`).get()) {
+      throw Error("Audit reconciliation required");
+    }
+  } finally {
+    expected.close();
+  }
+}
+
+export function openStore(dir, initialize = false, config = {}) {
+  const { paths, check } = storage(dir, initialize, config);
+  const db = new DatabaseSync(paths[0]);
+  let audit;
+  try {
+    db.exec("PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY; PRAGMA locking_mode=EXCLUSIVE");
+    db.prepare("ATTACH DATABASE ? AS audit").run(paths[1]);
+    for (const name of ["main", "audit"]) {
+      db.exec(`PRAGMA ${name}.secure_delete=ON; PRAGMA ${name}.synchronous=FULL;
+        PRAGMA ${name}.journal_mode=DELETE; PRAGMA ${name}.journal_size_limit=0`);
+    }
+    db.exec("BEGIN EXCLUSIVE");
+    check(true);
+    if (initialize) db.exec(schema + auditSchema);
+    db.exec("COMMIT");
+    verifyAudit(db, initialize);
+    audit = recorder(db, check, config);
+    const record = audit.begin(initialize ? "init" : config.COMMAND === "serve" ? "serve" : "check");
+    try {
+      verify(db);
+    } catch (error) {
+      record("error");
+      throw error;
+    }
+    record("verified");
   } catch (error) {
     db.close();
     throw error;
   }
 
+  const key = db.prepare("SELECT record_key FROM originals WHERE id=?");
+  const targets = id => id ? [key.get(id)?.record_key].filter(Boolean) : [];
+  function manual(task, id, work) {
+    const record = audit.begin(task);
+    let keys = [];
+    try {
+      return transaction(db, () => {
+        keys = targets(id);
+        const changed = work();
+        if (changed && !keys.length) throw Error("Missing target");
+        record(changed ? "changed" : "unchanged", keys);
+        return changed;
+      });
+    } catch (error) {
+      record("error", keys);
+      throw error;
+    }
+  }
+
   return {
-    db,
-    DB: {
-      prepare(sql) {
-        const statement = db.prepare(sql);
-        return {
-          bind: (...args) => ({
-            first: () => statement.get(...args),
-            all: () => ({ results: statement.all(...args) }),
-            run: () => statement.run(...args),
+    db, deny: audit.deny,
+    DB: database(db),
+    async operator(peer, [, id, action, retry], work) {
+      const record = audit.begin(retry ? "retry" : action || (id ? "detail" : "list"), peer);
+      let keys = [];
+      try {
+        keys = targets(id);
+        if (keys.length) record("target", keys);
+        const response = await work({
+          DB: database(db, () => {
+            if (!keys.length) throw Error("Missing target");
+            record("change", keys);
           }),
-        };
-      },
+          recordList(ids) {
+            keys = ids.map(id => key.get(id).record_key);
+          },
+        });
+        if (id && response.ok && !keys.length) throw Error("Missing target");
+        record(String(response.status), keys);
+        return response;
+      } catch (error) {
+        record("error", keys);
+        throw error;
+      }
+    },
+    removeExpired(sql, ...args) {
+      return transaction(db, () => {
+        const rows = db.prepare("SELECT id, record_key FROM originals JOIN applications USING(id) WHERE expires<=?").all(args[0]);
+        const removed = db.prepare(sql + " RETURNING id").all(...args);
+        if (removed.length) {
+          const keys = new Map(rows.map(row => [row.id, row.record_key]));
+          audit.expire(removed.map(({ id }) => {
+            if (!keys.has(id)) throw Error("Missing target");
+            return keys.get(id);
+          }));
+        }
+      });
     },
     APPLICATIONS: {
       save(insert, id, bytes) {
@@ -98,14 +196,17 @@ export function openStore(dir, initialize = false) {
           WHERE id=? AND expires>? AND restriction!='stopped'`).get(id, Date.now())?.image;
       },
     },
+    invalidInput(task) {
+      audit.begin(task)("invalid");
+    },
     // Offline, single-case operations only. No network route or automatic release.
     restrict(id, received, next) {
       if (!["publication", "stopped"].includes(next)) return 0;
-      return db.prepare(`UPDATE applications SET restriction=? WHERE id=? AND received=?
-        AND (restriction='none' OR (restriction='publication' AND ?='stopped'))`).run(next, id, received, next).changes;
+      return manual(next, id, () => db.prepare(`UPDATE applications SET restriction=? WHERE id=? AND received=?
+        AND (restriction='none' OR (restriction='publication' AND ?='stopped'))`).run(next, id, received, next).changes);
     },
     erase(id, received) {
-      return transaction(db, () => {
+      return manual("erase", id, () => {
         verify(db);
         return db.prepare(`DELETE FROM applications WHERE id=? AND received=? AND restriction='stopped'
           AND NOT EXISTS (SELECT 1 FROM notifications WHERE application=applications.id AND state IN ('sending','unknown'))`)

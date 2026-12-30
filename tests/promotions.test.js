@@ -636,6 +636,8 @@ test("private detail, source and decisions require bearer, link and code reveal 
   const result = await (await call("status", proof(token), null)).json();
   assert.equal(result.state, "rejected");
   assert.equal(result.reason, "게시 기준을 충족하지 않았어요.");
+  assert.equal(typeof mail[2].subject, "string");
+  assert.equal(typeof mail[2].text, "string");
   for (const value of [id.slice(0, 12), confirmation, "<script>", "일정", "반려", "충족"]) {
     assert.ok(!mail[2].subject.includes(value));
     assert.ok(!mail[2].text.includes(value));

@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { randomBytes } = require("node:crypto");
+const { createHash, randomBytes } = require("node:crypto");
 
 const origin = "https://intake.example.org";
 const date = "2000-01-01";
@@ -28,7 +28,9 @@ async function fixture(t, approved = notice, enabled = true) {
   const { openStore, createApp } = await import("../server/direct.mjs");
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "direct-")));
   const mail = [];
-  const config = { ORIGIN: origin, ADMIN_IP: "192.0.2.5", ADMIN_TOKEN: randomBytes(32).toString("hex"),
+  const audit = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "audit-")));
+  const config = { OPERATOR_ID: "op-test", AUDIT_YEARS: "1", CLI_IP: "192.0.2.9", AUDIT_DIR: audit,
+    ORIGIN: origin, ADMIN_IP: "192.0.2.5", ADMIN_TOKEN: randomBytes(32).toString("hex"),
     PROMOTIONS_ENABLED: String(enabled), PROMOTIONS_POLICY_DATE: date, MAIL_FROM: "sender@example.org",
     RESEND_API_KEY: randomBytes(32).toString("hex") };
   t.mock.method(globalThis, "fetch", async (url, options) => {
@@ -37,10 +39,18 @@ async function fixture(t, approved = notice, enabled = true) {
     return Response.json({ id: "accepted" });
   });
   const f = { config, mail, dir };
-  t.after(() => { f.store?.db.close(); fs.rmSync(dir, { recursive: true }); });
+  t.after(() => { f.store?.db.close(); fs.rmSync(dir, { recursive: true }); fs.rmSync(audit, { recursive: true }); });
+  // Simulate independent approval only for these offline synthetic pairs.
+  f.pin = () => {
+    const digest = file => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+    config.DATA_SHA256 = digest(path.join(dir, "intake.sqlite"));
+    config.AUDIT_SHA256 = digest(path.join(audit, "audit.sqlite"));
+    return config;
+  };
   f.start = async init => {
     f.store?.db.close();
-    f.store = openStore(dir, init);
+    f.store = null;
+    f.store = openStore(dir, init, init ? config : f.pin());
     f.app = await createApp(f.store, config, approved);
   };
   await f.start(true);
@@ -51,6 +61,7 @@ async function fixture(t, approved = notice, enabled = true) {
     }), ip);
   };
   f.admin = (route, body) => f.call("/admin" + route, body, config.ADMIN_IP, { Authorization: "Bearer " + config.ADMIN_TOKEN });
+  f.events = () => f.store.db.prepare("SELECT * FROM audit.events ORDER BY seq").all();
   f.generation = async () => (await (await f.call("/intake")).json()).generation;
   return f;
 }
@@ -107,7 +118,25 @@ test("direct receipt, confidential review, status, stop, erase and stale generat
   assert.equal((await f.call("/status", proof(token))).status, 404);
   assert.equal((await f.admin("/" + id + "/image")).status, 404);
   assert.equal((await f.call("/applications", application(g))).status, 409);
+  const { record_key } = f.store.db.prepare("SELECT record_key FROM originals").get();
   assert.equal(f.store.erase(id, received), 1);
+  const events = f.events();
+  assert.deepEqual(events.filter(e => e.task === "auth").map(e => [e.actor, e.peer, e.outcome]),
+    [[null, f.config.ADMIN_IP, "401"], [null, "192.0.2.1", "403"]]);
+  for (const [task, outcome] of [["image", "200"], ["review", "204"], ["reject", "204"], ["detail", "200"],
+    ["image", "404"], ["stopped", "unchanged"], ["stopped", "changed"], ["erase", "changed"]]) {
+    const event = events.find(e => e.task === task && e.outcome === outcome);
+    assert.deepEqual(JSON.parse(event.targets), [record_key]);
+    assert.equal(event.actor, f.config.OPERATOR_ID);
+    assert.equal(event.peer, ["stopped", "erase"].includes(task) ? f.config.CLI_IP : f.config.ADMIN_IP);
+    assert.ok(Math.abs(event.at - Math.floor(Date.now() / 1000)) < 60);
+    assert.ok(event.retain_until >= event.at + 365 * 86400);
+    assert.ok(events.some(e => e.operation === event.operation && e.outcome === "start"));
+  }
+  const audit = JSON.stringify(events);
+  for (const value of [token, id.slice(0, 12), f.config.ADMIN_TOKEN, confirmation, "동아리", "시험 사유",
+    "test@example.org", "/admin", "https:", png.toString("base64"), f.mail[0].key]) assert.ok(!audit.includes(value));
+  assert.ok(!JSON.stringify(f.mail).includes(record_key));
   assert.equal((await f.call("/status", proof(token))).status, 404);
   assert.notEqual(await f.generation(), g);
   assert.equal((await f.call("/applications", application(g))).status, 409);
@@ -160,7 +189,7 @@ test("direct pages and APIs isolate the two allowed origins and limit only the s
 test("direct storage fails closed on missing, public or inconsistent files and incomplete writes", async t => {
   const { openStore } = await import("../server/direct.mjs");
   const f = await fixture(t);
-  assert.throws(() => openStore(f.dir, true));
+  assert.throws(() => openStore(f.dir, true, f.config));
   const g = await f.generation();
   const { db } = f.store;
   db.exec("CREATE TRIGGER fault BEFORE INSERT ON originals BEGIN SELECT raise(ABORT, 'fault'); END");
@@ -174,12 +203,12 @@ test("direct storage fails closed on missing, public or inconsistent files and i
   db.exec("DELETE FROM originals");
   db.close();
   f.store = null;
-  assert.throws(() => openStore(f.dir), /Invalid promotion/);
+  assert.throws(() => openStore(f.dir, false, f.pin()), /Invalid promotion/);
   const file = path.join(f.dir, "intake.sqlite");
   fs.chmodSync(file, 0o644);
-  assert.throws(() => openStore(f.dir), /Private database/);
+  assert.throws(() => openStore(f.dir, false, f.config), /Private database/);
   fs.unlinkSync(file);
-  assert.throws(() => openStore(f.dir), { code: "ENOENT" });
+  assert.throws(() => openStore(f.dir, false, f.config), { code: "ENOENT" });
 });
 
 function chunk(type, payload) {
@@ -238,6 +267,9 @@ test("2 MiB originals, bounded approval, withdrawal and restart expiry use the s
     assert.equal(f.store.db.prepare("SELECT count(*) n FROM " + table).get().n, 0);
   }
   assert.equal(await f.generation(), g);
+  for (const task of ["approve", "publication", "withdraw", "expire"]) {
+    assert.ok(f.events().some(e => e.task === task && ["204", "changed", "removed"].includes(e.outcome)));
+  }
 });
 
 test("direct retries preserve uncertainty, the idempotency key and the hold on early deletion", async t => {
@@ -264,6 +296,12 @@ test("direct retries preserve uncertainty, the idempotency key and the hold on e
   assert.equal(attempts.length, 2);
   f.store.db.exec("UPDATE applications SET expires=0");
   await f.app.expire();
+  const events = f.events();
+  assert.deepEqual(events.filter(e => e.task === "retry" && /^\d+$/.test(e.outcome)).map(e => e.outcome), ["502", "404"]);
+  const expiry = events.find(e => e.task === "expire");
+  assert.equal(expiry.actor, null);
+  assert.equal(expiry.peer, null);
+  assert.equal(expiry.targets, events.find(e => e.task === "stopped" && e.outcome === "changed").targets);
   assert.notEqual(await f.generation(), g);
   assert.equal(f.store.db.prepare("SELECT count(*) n FROM originals").get().n, 0);
 });
@@ -356,8 +394,39 @@ test("only the pinned ingress may supply HTTPS, host and one client IP for multi
   assert.match(await request("GET /admin", forward(f.config.ADMIN_IP) + auth), /^HTTP\/1.1 200/);
   const body = new Response(application(await f.generation()));
   const bytes = Buffer.from(await body.arrayBuffer());
-  const response = await request("POST /applications", [forward(visitor), "Origin: " + formOrigin,
-    "Content-Type: " + body.headers.get("Content-Type"), "Content-Length: " + bytes.length].join("\r\n"), bytes);
+  const upload = (data = bytes) => request("POST /applications", [forward(visitor), "Origin: " + formOrigin,
+    "Content-Type: " + body.headers.get("Content-Type"), "Content-Length: " + data.length].join("\r\n"), data);
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  globalThis.fetch.mock.mockImplementationOnce(async (url, options) => {
+    started.resolve();
+    await finish.promise;
+    f.mail.push(JSON.parse(options.body));
+    return Response.json({ id: "mock" });
+  });
+  // Drop a body mid-read. Once the socket closes the next valid upload can proceed.
+  const partial = new Duplex({ read() {}, write(data, encoding, done) { done(); } });
+  partial.remoteAddress = proxy;
+  server.emit("connection", partial);
+  partial.push(Buffer.from("POST /applications HTTP/1.1\r\n" + get("192.0.2.21") +
+    "\r\nContent-Type: " + body.headers.get("Content-Type") + "\r\nContent-Length: " + bytes.length + "\r\n\r\nx"));
+  await new Promise(setImmediate);
+  assert.match(await upload(), /^HTTP\/1.1 503/);
+  partial.destroy();
+  await once(partial, "close");
+  await new Promise(setImmediate);
+  const first = upload();
+  await started.promise;
+  const id = f.store.db.prepare("SELECT id FROM applications").get().id;
+  for (let i = 0; i < 6; i++) assert.match(await upload(), /^HTTP\/1.1 503/);
+  assert.match(await request("POST /admin/" + id + "/approve", forward(f.config.ADMIN_IP) + auth + "\r\nOrigin: " + origin + "\r\nContent-Length: 0"), /^HTTP\/1.1 503/);
+  assert.match(await request("GET /admin/" + id + "/image", forward(f.config.ADMIN_IP) + auth), /^HTTP\/1.1 503/);
+  assert.deepEqual(f.events().filter(e => e.outcome === "503").map(e => e.task), ["approve", "image"]);
+  finish.resolve();
+  const response = await first;
+  assert.match(await upload(Buffer.from("invalid")), /^HTTP\/1.1 400/);
+  assert.match(await upload(), /^HTTP\/1.1 200/);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM applications").get().n, 1);
   assert.match(response, /^HTTP\/1.1 201/);
   assert.equal(f.mail.length, 1);
   const token = f.mail[0].text.split("#v2.")[1];
@@ -385,7 +454,7 @@ for (const missing of ["received", "rejected", "approved", "withdrawn"]) {
     db.prepare("DELETE FROM notifications WHERE event=?").run(missing);
     db.close();
     f.store = null;
-    assert.throws(() => openStore(f.dir), /Invalid promotion/);
+    assert.throws(() => openStore(f.dir, false, f.pin()), /Invalid promotion/);
     assert.equal(f.mail.length, 1);
   });
 }
@@ -526,4 +595,151 @@ test("lookup pairs are bound to one application even after intake is paused", as
   const result = await f.call("/status", b + "." + second);
   assert.deepEqual(await result.json(), { state: "received" });
   assert.equal(f.mail.length, 2);
+});
+
+test("only actual list members have independent audit keys, retained after deletion", async t => {
+  const f = await fixture(t);
+  const g = await f.generation();
+  const { db } = f.store;
+  const initial = f.events().length;
+  for (const title of ["A", "B", "C"]) assert.equal((await f.call("/applications", application(g, { title }))).status, 201);
+  const rows = db.prepare("SELECT id, received, record_key, token FROM originals JOIN applications USING(id) ORDER BY title").all();
+  assert.equal((await f.call("/status", proof(rows[0].token))).status, 200);
+  assert.equal(f.events().length, initial);
+  assert.equal(new Set(rows.map(row => row.record_key)).size, 3);
+  const [a, b, c] = rows;
+  assert.equal(f.store.restrict(c.id, c.received, "stopped"), 1);
+  const list = await (await f.admin("")).json();
+  assert.deepEqual(list.map(row => row.id).sort(), [a.id, b.id].sort());
+  const keys = JSON.parse(f.events().at(-1).targets);
+  assert.deepEqual(keys, list.map(item => rows.find(row => row.id === item.id).record_key));
+  assert.ok(!JSON.stringify(list).includes(a.record_key));
+  assert.equal((await f.call("/status", proof(a.record_key))).status, 404);
+  assert.throws(() => db.exec("DELETE FROM audit.events"), /append only/);
+  assert.throws(() => db.exec("UPDATE audit.events SET actor=NULL"), /append only/);
+  assert.equal(f.store.erase(c.id, c.received), 1);
+  await f.start(false);
+  assert.ok(f.events().some(e => e.task === "erase" && e.targets === JSON.stringify([c.record_key])));
+});
+
+for (const outcome of ["start", "200", "change", "changed", "removed"]) {
+  test("audit failure blocks disclosure or rolls back " + outcome, async t => {
+    const f = await fixture(t);
+    const g = await f.generation();
+    const { id } = await (await f.call("/applications", application(g))).json();
+    const { db } = f.store;
+    const { received } = db.prepare("SELECT received FROM applications").get();
+    if (outcome === "changed" || outcome === "removed") f.store.restrict(id, received, "stopped");
+    if (outcome === "removed") db.exec("UPDATE applications SET expires=0");
+    db.exec(`CREATE TRIGGER audit.fault BEFORE INSERT ON events WHEN NEW.outcome='${outcome}'
+      BEGIN SELECT raise(ABORT,'fault'); END`);
+    let reads = 0;
+    t.mock.method(f.store.APPLICATIONS, "get", () => { reads++; return png; });
+    if (outcome === "changed") assert.throws(() => f.store.erase(id, received));
+    else if (outcome === "removed") await assert.rejects(f.app.expire());
+    else {
+      const response = outcome === "change" ? await f.admin("/" + id + "/review", "") : await f.admin("/" + id + "/image");
+      assert.equal(response.status, 503);
+      assert.equal((await response.arrayBuffer()).byteLength, 0);
+    }
+    assert.equal(reads, outcome === "200" ? 1 : 0);
+    db.exec("DROP TRIGGER audit.fault");
+    assert.equal((await f.admin("")).status, 503);
+    assert.equal(db.prepare("SELECT state FROM applications").get().state, "received");
+    assert.equal(db.prepare("SELECT count(*) n FROM originals").get().n, 1);
+    assert.equal(f.mail.length, 1);
+    assert.equal(await f.generation(), g);
+    if (["change", "200", "changed"].includes(outcome)) await assert.rejects(f.start(false), /reconciliation/);
+  });
+}
+
+test("reopening needs a private current pair, explicit operator and retention, and exclusive SQLite access", async t => {
+  const { openStore } = await import("../server/direct.mjs");
+  const { spawnSync } = require("node:child_process");
+  const f = await fixture(t);
+  const file = path.join(f.config.AUDIT_DIR, "audit.sqlite");
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  const run = (cmd, input) => spawnSync(process.execPath, ["server/start.mjs", cmd], {
+    env: { ...f.config, DATA_DIR: f.dir, NODE_NO_WARNINGS: "1" }, input, encoding: "utf8",
+  });
+  const { DatabaseSync } = require("node:sqlite");
+  for (const filePath of [path.join(f.dir, "intake.sqlite"), file]) {
+    const rival = new DatabaseSync(filePath);
+    try {
+      assert.throws(() => rival.exec("BEGIN EXCLUSIVE"), /locked/);
+    } finally {
+      rival.close();
+    }
+  }
+  assert.equal(run("check").status, 1);
+  f.pin();
+  const { id } = await (await f.call("/applications", application(await f.generation()))).json();
+  const { received } = f.store.db.prepare("SELECT received FROM applications").get();
+  await f.admin("");
+  f.store.db.close();
+  f.store = null;
+  const stale = { ...f.config };
+  f.pin();
+  for (const key of ["DATA_SHA256", "AUDIT_SHA256", "OPERATOR_ID", "CLI_IP", "AUDIT_DIR", "AUDIT_YEARS"]) {
+    assert.throws(() => openStore(f.dir, false, { ...f.config, [key]: undefined }));
+    if (key.endsWith("_SHA256")) assert.throws(() => openStore(f.dir, false, { ...f.config, [key]: stale[key] }), /Unconfirmed/);
+  }
+  assert.throws(() => openStore(f.dir, false, { ...f.config, AUDIT_DIR: f.dir }));
+  fs.chmodSync(file, 0o644);
+  assert.throws(() => openStore(f.dir, false, f.config), /Private database/);
+  fs.chmodSync(file, 0o600);
+  fs.writeFileSync(file + "-journal", "pending");
+  assert.throws(() => openStore(f.dir, false, f.config), /reconciliation/);
+  fs.unlinkSync(file + "-journal");
+  assert.equal(run("check").status, 0);
+  assert.equal(run("check").status, 1);
+  f.pin();
+  const bad = run("stopped", "invalid");
+  assert.equal(bad.status, 1);
+  assert.equal(bad.stderr.trim(), "Promotion service unavailable.");
+  f.config.AUDIT_YEARS = "2";
+  for (const cmd of ["publication", "stopped", "erase"]) {
+    f.pin();
+    assert.equal(run(cmd, JSON.stringify({ id, received })).status, 0);
+  }
+  await f.start(false);
+  const changes = f.events().filter(e => e.outcome === "changed");
+  assert.deepEqual(changes.map(e => e.task), ["publication", "stopped", "erase"]);
+  assert.ok(changes.every(e => e.peer === f.config.CLI_IP && e.retain_until >= e.at + 730 * 86400));
+  assert.ok(f.events().some(e => e.task === "stopped" && e.outcome === "invalid"));
+  f.store.db.close();
+  f.store = null;
+  f.pin();
+  fs.unlinkSync(file);
+  assert.throws(() => openStore(f.dir, false, f.config), { code: "ENOENT" });
+  assert.throws(() => openStore(f.dir, true, f.config));
+  assert.equal(fs.existsSync(file), false);
+});
+
+test("an older consistent pair cannot resume after an erase or replay mail against current approval", async t => {
+  const { openStore } = await import("../server/direct.mjs");
+  const f = await fixture(t);
+  const generation = await f.generation();
+  const { id } = await (await f.call("/applications", application(generation))).json();
+  const { received } = f.store.db.prepare("SELECT received FROM applications").get();
+  f.store.db.close();
+  f.store = null;
+  const paths = [path.join(f.dir, "intake.sqlite"), path.join(f.config.AUDIT_DIR, "audit.sqlite")];
+  const old = paths.map(file => fs.readFileSync(file));
+  await f.start(false);
+  assert.equal(f.store.restrict(id, received, "stopped"), 1);
+  assert.equal(f.store.erase(id, received), 1);
+  f.store.db.close();
+  f.store = null;
+  f.pin();
+  const current = paths.map(file => fs.readFileSync(file));
+  paths.forEach((file, i) => fs.writeFileSync(file, old[i]));
+  assert.throws(() => openStore(f.dir, false, f.config), /Unconfirmed/);
+  fs.writeFileSync(paths[0], current[0]);
+  assert.throws(() => openStore(f.dir, false, f.config), /Unconfirmed/);
+  fs.writeFileSync(paths[1], current[1]);
+  await f.start(false);
+  assert.notEqual(await f.generation(), generation);
+  assert.equal((await f.call("/applications", application(generation))).status, 409);
+  assert.equal(f.mail.length, 1);
 });

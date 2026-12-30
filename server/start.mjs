@@ -40,14 +40,20 @@ async function serve(store, config) {
 async function run() {
   process.umask(0o077);
   const command = process.argv[2];
-  const store = openStore(process.env.DATA_DIR, command === "init");
+  if (!["serve", "init", "check", "publication", "stopped", "erase"].includes(command)) throw Error();
+  const store = openStore(process.env.DATA_DIR, command === "init", { ...process.env, COMMAND: command });
   try {
     if (command === "serve") return await serve(store, process.env);
     if (command !== "init" && command !== "check") {
-      if (!["publication", "stopped", "erase"].includes(command)) throw Error();
       // The identifier and timestamp never appear in the command line.
-      const { id, received } = JSON.parse(readFileSync(0, "utf8"));
-      if (typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id) || !Number.isSafeInteger(received)) throw Error();
+      let id, received;
+      try {
+        ({ id, received } = JSON.parse(readFileSync(0, "utf8")));
+        if (typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id) || !Number.isSafeInteger(received)) throw Error();
+      } catch {
+        store.invalidInput(command);
+        throw Error();
+      }
       const changed = command === "erase" ? store.erase(id, received) : store.restrict(id, received, command);
       if (changed !== 1) throw Error();
     }

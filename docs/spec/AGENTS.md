@@ -70,7 +70,7 @@ LinKHU 스펙 세트를 읽고 고칠 때 필요한 문서와 코드 위치, 작
 | 지원 서비스 목록 | [src/data.js](../../src/data.js) | 3-2 카테고리, 6-2 데이터 |
 | 공용 규칙 | [src/shared.js](../../src/shared.js) | 3-4 기본 목록, 3-5 검색, 4-4-5 구성 요소, 4-1-4 팝업 카드 이름 |
 | 팝업 | [src/popup.html](../../src/popup.html), [popup.css](../../src/popup.css), [popup.js](../../src/popup.js) | 4-1-1 팝업 영역, 6-1-1~6-1-3, 6-1-6 단축키 안내 |
-| 홍보 | [팝업](../../src/promotion.js), [신청](../../landing/promote/), [목록](../../landing/assets/promotions.json), [관리](../../landing/promote/admin/), [개인 상태](../../landing/promote/status/), [전용 서버](../../server/start.mjs), [요청](../../server/direct.mjs), [저장](../../server/store.mjs), [공통 처리](../../workers/promotions.mjs), [초기 스키마](../../workers/promotions.sql) | 4-1-1 팝업, 4-1-6 신청, 4-5-1 저장, 5-7 계약, 6-1-13 동작, 7-4-9 운영 |
+| 홍보 | [팝업](../../src/promotion.js), [신청](../../landing/promote/), [목록](../../landing/assets/promotions.json), [관리](../../landing/promote/admin/), [개인 상태](../../landing/promote/status/), [전용 서버](../../server/start.mjs), [요청](../../server/direct.mjs), [저장](../../server/store.mjs), [운영자 기록](../../server/audit.mjs), [공통 처리](../../workers/promotions.mjs), [초기 스키마](../../workers/promotions.sql) | 4-1-1 팝업, 4-1-6 신청, 4-5-1 저장, 5-7 계약, 6-1-13 동작, 7-4-9 운영 |
 | 설정 | [src/options.html](../../src/options.html), [options.css](../../src/options.css), [options.js](../../src/options.js) | 4-1-2, 4-1-3 설정, 6-1-4 설정 저장, 6-1-6 단축키 안내 |
 | 테마와 토큰 | [src/theme.js](../../src/theme.js), [theme.css](../../src/theme.css) | 4-2-2 디자인 토큰 규칙, 4-3 테마, 6-1-5 테마 적용 |
 | 버전 안내 | [src/version.js](../../src/version.js) | 4-5-1 저장 키 목록, 5-3 GitHub API, 6-1-12 버전 안내 |
@@ -137,8 +137,9 @@ LinKHU 스펙 세트를 읽고 고칠 때 필요한 문서와 코드 위치, 작
 
 | 스펙에서 부르는 이름 | 명령 | 역할 |
 | --- | --- | --- |
-| 전용 저장소 초기화 | `node server/start.mjs init` | 전용 사용자와 비어 있는 저장 경로에서 최초 한 번만 실행 |
-| 전용 저장소 확인 | `node server/start.mjs check` | 파일과 정의, 무결성 검사. 신청 내용은 출력하지 않음 |
+| 전용 저장소 초기화 | `node server/start.mjs init` | 전용 사용자와 비어 있는 신청·감사 경로에서 최초 한 번만 실행 |
+| 전용 저장소 확인 | `node server/start.mjs check` | 최신 파일 두 개와 정의, 무결성 검사. 확인 이력을 남기고 신청 내용은 출력하지 않음 |
+| 전용 단건 처리 | `node server/start.mjs <publication 또는 stopped 또는 erase>` | 서버 중단 후 표준 입력으로 한 건의 `id`와 `received`를 JSON으로 받음 |
 | 전용 서버 실행 | `node server/start.mjs serve` | [7-4-9](7-4-DEPLOYMENT.md#7-4-9-홍보-운영)의 조건 확인 후 전용 서버에서만 실행 |
 | 자동 테스트 | `npm test` | `node --test`로 `tests/`의 `*.test.js` 실행 |
 | 자동 접속 검사 | `npm run check:links -- --report <파일> --state <파일>` | 모든 지원 서비스 주소 검사와 Markdown 보고서 생성 |

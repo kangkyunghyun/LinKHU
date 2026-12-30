@@ -496,7 +496,15 @@ async function detail(env, row) {
 }
 
 async function admin(request, env, match) {
-  if (!authorized(request, env)) return reply(401);
+  if (!authorized(request, env)) {
+    env.deny?.(env.peer, 401);
+    return reply(401);
+  }
+  if (env.operator) return env.operator(env.peer, match, context => manage(request, { ...env, ...context }, match));
+  return manage(request, env, match);
+}
+
+async function manage(request, env, match) {
   const [, id, action, retry] = match;
   const read = !action || action === "image";
   if (request.method !== (read ? "GET" : "POST")) return reply(405);
@@ -507,7 +515,9 @@ async function admin(request, env, match) {
     const { results: current } = await db.prepare(`SELECT id, restriction FROM applications
       WHERE expires>? AND restriction IN ('none','publication')`).bind(Date.now()).all();
     const allowed = new Map(current.map(row => [row.id, row.restriction]));
-    return reply(200, results.filter(row => allowed.has(row.id)).map((row) => {
+    const visibleRows = results.filter(row => allowed.has(row.id));
+    env.recordList?.(visibleRows.map(row => row.id));
+    return reply(200, visibleRows.map((row) => {
       const { policy, ...visible } = row;
       return { ...visible, state: stateOf({ ...row, restriction: allowed.get(row.id) }, env) };
     }));
@@ -593,9 +603,9 @@ export default {
   async scheduled(controller, env) {
     const now = Date.now();
     // Separate commits keep ordinary expiry independent of a broken rotation.
-    await env.DB.prepare("DELETE FROM applications WHERE expires<=? AND restriction IN ('none','publication')").bind(now).run();
-    await env.DB.prepare(`DELETE FROM applications WHERE expires<=? AND restriction='stopped' AND EXISTS (${readyGeneration})`)
-      .bind(now, rotation).run();
+    const remove = env.removeExpired || ((sql, ...args) => env.DB.prepare(sql).bind(...args).run());
+    await remove("DELETE FROM applications WHERE expires<=? AND restriction IN ('none','publication')", now);
+    await remove(`DELETE FROM applications WHERE expires<=? AND restriction='stopped' AND EXISTS (${readyGeneration})`, now, rotation);
     // A missing or altered trigger skips deletion. Surface that fault to Cron.
     await intakeGeneration(env);
   },
