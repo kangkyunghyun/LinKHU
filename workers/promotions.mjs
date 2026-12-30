@@ -2,7 +2,7 @@
 const origin = "https://linkhu.nageunelab.com";
 const maxFile = 2 * 1024 * 1024;
 const maxBody = maxFile + 32 * 1024;
-const fields = ["generation", "title", "category", "url", "description", "start", "end", "email",
+const fields = ["generation", "confirmation", "title", "category", "url", "description", "start", "end", "email",
   "image", "consent", "transfer", "policy"];
 
 const day = 86400000;
@@ -42,7 +42,8 @@ function period(start, end, expires) {
 
 function readFields(data) {
   if ([...data.keys()].length !== fields.length || !fields.every((key) => data.has(key))) return;
-  const { image, generation, ...entry } = Object.fromEntries(data);
+  const { image, generation, confirmation, ...entry } = Object.fromEntries(data);
+  if (typeof confirmation !== "string" || !/^[a-f0-9]{32}$/.test(confirmation)) return;
   if (!(image instanceof File) || !image.size || image.size > maxFile) return;
   for (const [key, value] of Object.entries(entry)) {
     if (typeof value !== "string" || !value.trim() || /[\x00\u202a-\u202e\u2066-\u2069]/.test(value)
@@ -128,20 +129,6 @@ function stateOf(row, env) {
   return row.restriction === "none" && env.PUBLIC_FEED_ENABLED === "true" && currentPolicy(env, row.policy) ? "live" : "approved";
 }
 
-const labels = {
-  received: "접수", approved: "승인", rejected: "반려", withdrawn: "승인 철회",
-};
-
-function message(row, event, site) {
-  const lines = [`홍보 신청을 접수했습니다. 운영자가 검토한 뒤 결과를 이메일로 안내합니다.`];
-  if (event === "approved") lines[0] = `홍보 신청을 승인했습니다. 승인 기간은 ${row.approved_start}부터 ${row.approved_end}까지입니다(한국 시간). 외부 배너를 지원하는 확장 버전에서만 표시할 수 있으며 실제 노출은 보장되지 않습니다.`;
-  if (event === "rejected") lines[0] = `홍보 신청을 반려했습니다.\n사유\n${row.reason}`;
-  if (event === "withdrawn") lines[0] = "홍보 신청 승인을 철회했습니다.";
-  lines.push(`접수 번호 ${row.id.slice(0, 12)}`, "아래 링크에서 접수일부터 최대 30일간 상태를 확인할 수 있습니다. 조회는 더 일찍 종료될 수 있습니다. 다른 사람에게 공유하지 마세요.",
-    `${site}/promote/status/#${row.token}`);
-  return lines.join("\n\n");
-}
-
 const lease = 60000;
 const retryWindow = 23 * 3600000; // Resend keeps the idempotency key for 24 hours.
 
@@ -162,9 +149,16 @@ function available(env, id) {
 }
 
 function mailBody(env, row, event) {
+  const received = event === "received";
   return JSON.stringify({
-    from: env.MAIL_FROM, to: [row.email], subject: `[LinKHU] 홍보 신청 ${labels[event]} 안내`,
-    text: message(row, event, env.DIRECT_ORIGIN || origin),
+    from: env.MAIL_FROM, to: [row.email],
+    subject: received ? "[LinKHU] 홍보 신청 접수 안내" : "[LinKHU] 홍보 신청 검토 결과 안내",
+    text: [
+      received ? "홍보 신청을 받았습니다." : "홍보 신청 검토 결과가 준비됐습니다.",
+      "신청하신 분은 아래 안내 페이지에서 접수 완료 화면의 비공개 확인번호를 입력해 주세요. 접수일부터 최대 30일 동안 조회할 수 있으며 더 일찍 종료될 수 있습니다.",
+      "잘못 받으셨다면 링크를 열거나 일본 서버에 접속하지 않고 privacy@nageunelab.com으로 알려 주세요. 이 메일이나 링크를 전달하지 마세요.",
+      `${origin}/promote/status/#v2.${row.token}`,
+    ].join("\n\n"),
   });
 }
 
@@ -178,6 +172,7 @@ async function notify(env, row, event, retry = false) {
     return 503;
   }
   const body = mailBody(env, row, event);
+  const mailKey = await digest(encoder.encode(JSON.stringify([row.id, event])));
   const payloadHash = await digest(encoder.encode(body));
   // A rejected retry cannot settle a previous request whose response was lost.
   const previous = retry ? await env.DB.prepare("SELECT state, attempts FROM notifications WHERE application=? AND event=?")
@@ -219,7 +214,7 @@ async function notify(env, row, event, retry = false) {
       method: "POST", redirect: "error", signal: AbortSignal.timeout(10000),
       headers: {
         Authorization: `Bearer ${env.RESEND_API_KEY}`, "Content-Type": "application/json",
-        "Idempotency-Key": `promotion/${row.id}/${event}`,
+        "Idempotency-Key": mailKey,
       },
       body,
     });
@@ -276,7 +271,7 @@ const quotaRows = `FROM applications WHERE ${counted} AND email=? AND received>?
 // Resolve required columns without reading any application or notification data.
 async function intakeGeneration(env) {
   const row = await env.DB.prepare(`${readyGeneration}
-    AND NOT EXISTS (SELECT policy, restriction FROM applications WHERE 0)
+    AND NOT EXISTS (SELECT policy, restriction, confirmation_hash FROM applications WHERE 0)
     AND NOT EXISTS (SELECT payload_hash FROM notifications WHERE 0)
     AND EXISTS (SELECT 1 FROM sqlite_schema WHERE type='index' AND name='applications_quota' AND sql=?)
     AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE name='applications_recipient')
@@ -308,8 +303,10 @@ async function apply(request, env, ctx) {
   const bytes = new Uint8Array(await image.arrayBuffer());
   if (!validImage(bytes, image.type)) return reply(415);
   const hash = await digest(bytes);
+  const confirmationHash = await digest(encoder.encode(form.get("confirmation")));
   const fingerprint = await digest(encoder.encode(JSON.stringify([entry, hash])));
   const existing = () => env.DB.prepare(`SELECT a.restriction,
+    CASE WHEN a.restriction!='stopped' THEN a.confirmation_hash=? END AS matches,
     CASE WHEN a.restriction!='stopped' THEN a.id END AS id,
     CASE WHEN a.restriction!='stopped' THEN a.token END AS token,
     CASE WHEN a.restriction!='stopped' THEN
@@ -318,9 +315,9 @@ async function apply(request, env, ctx) {
     END AS pending
     FROM applications a
     WHERE a.fingerprint=? AND a.policy=? AND a.expires>?`)
-    .bind(fingerprint, policy, Date.now()).first();
-  async function receipt({ id, token, pending, restriction }, status = 200) {
-    if (restriction === "stopped" || (status === 200 && await intakeGeneration(env) !== generation)) return reply(409);
+    .bind(confirmationHash, fingerprint, policy, Date.now()).first();
+  async function receipt({ id, token, pending, restriction, matches }, status = 200) {
+    if (!matches || restriction === "stopped" || (status === 200 && await intakeGeneration(env) !== generation)) return reply(409);
     if (pending) {
       await notify(env, { id, token, email: entry.email }, "received").catch(() => {});
     }
@@ -366,14 +363,14 @@ async function apply(request, env, ctx) {
   try {
     const insert = env.DB.prepare(`INSERT INTO applications
       (id, fingerprint, token, received, expires, title, category, url, description, email,
-       start, end, consent, transfer, mime, original_hash, policy)
-      SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE
+       start, end, consent, transfer, mime, original_hash, policy, confirmation_hash)
+      SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE
         (SELECT count(*) ${quotaRows}) < 3
         AND (SELECT generation FROM intake WHERE singleton=1)=?
       ON CONFLICT(fingerprint) DO NOTHING RETURNING id`)
       .bind(id, fingerprint, token, received, expires, entry.title, entry.category, entry.url,
         entry.description, entry.email, entry.start, entry.end, entry.consent, entry.transfer,
-        image.type, hash, policy, entry.email, received - day, generation);
+        image.type, hash, policy, confirmationHash, entry.email, received - day, generation);
     inserted = env.DIRECT_ORIGIN ? env.APPLICATIONS.save(insert, id, bytes) : await insert.first();
   } catch (error) {
     // SQLite's primary result code 19 and D1's explicit SQLITE_CONSTRAINT
@@ -382,7 +379,7 @@ async function apply(request, env, ctx) {
       || /^D1_ERROR: .*: SQLITE_CONSTRAINT(?: \(extended: SQLITE_CONSTRAINT_\w+\))?$/.test(error?.message);
     failure = rejected ? "rejected" : "unknown";
   }
-  if (inserted) return receipt({ id, token, pending: true }, 201);
+  if (inserted) return receipt({ id, token, pending: true, matches: true }, 201);
 
   let winner;
   try {
@@ -402,18 +399,22 @@ async function apply(request, env, ctx) {
 }
 
 async function status(request, env) {
-  const body = await readBody(request, 64);
-  if (!body.ok) return body;
-  const token = await body.text();
-  if (!/^[a-f0-9]{64}$/.test(token)) return reply(404);
-  const row = await env.DB.prepare(`SELECT id, substr(id,1,12) AS receipt, state, policy, approved_start, approved_end, reason
-    FROM applications WHERE token=? AND expires>? AND restriction IN ('none','publication')`).bind(token, Date.now()).first();
+  if (!currentPolicy(env, env.PROMOTIONS_POLICY_DATE)) return reply(503);
+  const body = await readBody(request, 97);
+  if (!body.ok) return reply(404);
+  const proof = await body.text();
+  if (!/^[a-f0-9]{64}\.[a-f0-9]{32}$/.test(proof)) return reply(404);
+  const [token, confirmation] = proof.split(".");
+  const hash = await digest(encoder.encode(confirmation));
+  const row = await env.DB.prepare(`SELECT id, state, policy, approved_start, approved_end
+    FROM applications WHERE token=? AND confirmation_hash=? AND expires>?
+      AND restriction IN ('none','publication')`).bind(token, hash, Date.now()).first();
   if (!row) return reply(404);
   const current = await available(env, row.id);
   if (!current) return reply(404);
-  const result = { receipt: row.receipt, state: stateOf({ ...row, ...current }, env) };
+  const result = { state: stateOf({ ...row, ...current }, env) };
   if (row.state === "approved") Object.assign(result, { start: row.approved_start, end: row.approved_end });
-  if (row.state === "rejected") result.reason = row.reason;
+  if (row.state === "rejected") result.reason = "게시 기준을 충족하지 않았어요.";
   return reply(200, result);
 }
 
