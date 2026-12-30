@@ -3071,28 +3071,126 @@ test("only a string receipt confirms an unchanged submission after a conflict", 
   }
 });
 
-test("mail retry errors ask for reconciliation before any further send", async () => {
-  for (const failure of ["503", "lost", "refresh"]) {
-    let focused;
-    const elements = { approve: { elements: { start: {} } }, reject: { elements: { reason: {} } } };
-    const get = id => elements[id] ??= { focus() { focused = id; } };
+function retryDesk(api) {
+  let confirmations = 0;
+  const window = new EventTarget();
+  const element = () => ({
+    children: [], append(...items) { this.children.push(...items); },
+    replaceChildren(...items) { this.children = items; },
+    contains(button) { return this.children.some(line => line.children.includes(button)); },
+    focus() { this.focused = true; }, reset() {}, removeAttribute() {}, setAttribute() {},
+    querySelectorAll: () => [], querySelector: () => ({}),
+  });
+  const fields = {};
+  const get = id => fields[id] ??= element();
+  get("approve").elements = { start: {}, end: {} };
+  get("reject").elements = { reason: { setCustomValidity() {} } };
+  require("node:vm").runInNewContext(pageScript("admin"), {
+    window, get, api, states: {}, document: { createElement: element },
+    confirm() { confirmations++; return false; },
+  });
+  return {
+    get, window, confirmations: () => confirmations,
+    login: () => get("login").onsubmit({ preventDefault() {} }),
+    retry: () => get("mail").children.at(-1)?.children[0],
+  };
+}
+
+test("retry controls require a fresh detail after a send or a failed list refresh", async () => {
+  for (const failure of [502, 503, "lost", "list", "detail", "unauthorized", "mismatch"]) {
     let posts = 0;
-    const context = {
-      states: {}, get, window: new EventTarget(),
-      async api(path, body) {
-        if (body !== undefined) posts++;
-        if (failure === "503") throw 503;
-        if (failure === "refresh" && body !== undefined) return new Response(null, { status: 204 });
-        throw Error("lost");
-      },
-    };
-    require("node:vm").runInNewContext(pageScript("admin") +
-      '\nsession = {}; selected = { id: "entry" }; change("retry/received");', context);
+    let failRefresh = false;
+    const entry = { id: "a", state: "rejected", expires: Date.now() + day };
+    const ui = retryDesk(async (path, body) => {
+      if (body !== undefined) {
+        posts++;
+        if (failure === "lost") throw new Error("lost");
+        if (typeof failure === "number") throw failure;
+        return new Response(null, { status: 204 });
+      }
+      if (path.endsWith("/image")) throw 404;
+      if (path === "admin") {
+        if (failRefresh || (posts && failure === "list")) throw 503;
+        return Response.json([entry]);
+      }
+      if (posts && failure === "unauthorized") throw 401;
+      if (posts && failure === "detail") throw 503;
+      if (posts && failure === "mismatch") return Response.json({ ...entry, id: "b", mail: [] });
+      return Response.json({ ...entry, mail: [
+        { event: "rejected", state: posts ? "unknown" : "failed", attempts: posts, retry: true },
+      ] });
+    });
+    const { get } = ui;
+    ui.login();
     await new Promise(setImmediate);
+    get("list").children[0].onclick();
+    await new Promise(setImmediate);
+    const old = ui.retry();
+    old.onclick();
+    old.onclick();
+    assert.equal(get("mail").children.length, 0);
+    await new Promise(setImmediate);
+    old.onclick();
     assert.equal(posts, 1);
-    assert.equal(focused, "notice");
-    if (failure === "refresh") assert.match(get("notice").textContent, /요청은 수락됐지만.*다시 발송하지 말고/);
-    else assert.match(get("notice").textContent, /처리 결과를 확인할 수 없어요.*다시 발송하기 전에.*발송 이력과 발송사 기록/);
-    assert.equal(get("desk").inert, false);
+    assert.equal(ui.retry(), undefined);
+    assert.equal(ui.confirmations(), 0);
+    assert.equal(get("notice").focused, true);
+    if (failure !== "unauthorized") assert.equal(get("desk").inert, false);
+    if (failure === "unauthorized") {
+      assert.equal(get("desk").hidden, true);
+      assert.equal(get("login").hidden, false);
+      assert.equal(get("list").children.length + get("facts").children.length, 0);
+      assert.match(get("notice").textContent, /다시 발송하지 말고.*로그인/);
+    } else if (["list", "detail", "mismatch"].includes(failure)) {
+      assert.match(get("notice").textContent, /요청은 수락됐지만.*다시 발송하지 말고/);
+    } else {
+      assert.match(get("notice").textContent, failure === 502
+        ? /수락을 확인하지 못했어요.*발송 이력과 발송사 기록/
+        : /처리 결과를 확인할 수 없어요.*다시 발송하기 전에.*발송 이력과 발송사 기록/);
+      get("list").children[0].onclick();
+      await new Promise(setImmediate);
+      const fresh = ui.retry();
+      fresh.onclick();
+      assert.equal(ui.confirmations(), 1);
+      failRefresh = true;
+      get("refresh").onclick();
+      await new Promise(setImmediate);
+      fresh.onclick();
+      assert.equal(ui.confirmations(), 1);
+      assert.equal(ui.retry(), undefined);
+      assert.equal(posts, 1);
+    }
   }
+});
+
+test("late retry controls cannot replace another application after re-login", async () => {
+  const late = Promise.withResolvers();
+  const rows = ["a", "b"].map(id => ({ id, title: id, state: "rejected", expires: Date.now() + day }));
+  let posts = 0;
+  const ui = retryDesk(async (path, body) => {
+    if (body !== undefined) { posts++; return late.promise; }
+    if (path === "admin") return Response.json(rows);
+    if (path.endsWith("/image")) throw 404;
+    return Response.json({ ...rows.find(row => path === "admin/" + row.id),
+      mail: [{ event: "rejected", attempts: 0, state: "failed", retry: true }] });
+  });
+  async function select(index) {
+    ui.login();
+    await new Promise(setImmediate);
+    ui.get("list").children[index].onclick();
+    await new Promise(setImmediate);
+  }
+  await select(0);
+  const old = ui.retry();
+  old.onclick();
+  ui.window.dispatchEvent(new Event("pagehide"));
+  await select(1);
+  const current = ui.retry();
+  assert.ok(current);
+  late.resolve(new Response(null, { status: 204 }));
+  await new Promise(setImmediate);
+  old.onclick();
+  assert.equal(posts, 1);
+  assert.equal(ui.get("title").textContent, "b");
+  assert.equal(ui.retry(), current);
 });
