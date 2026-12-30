@@ -200,7 +200,7 @@ test("carousel skips broken images and never follows a swipe as a link click", a
 });
 
 const exampleTerms = {
-  cloudflare: "이전 국가 가상국. 보유 기간 접수일부터 30일.",
+  oracle: "이전 국가 일본. 보유 기간 접수일부터 30일.",
   resend: "이전 국가 시험국. 보유 기간 발송일부터 30일.",
 };
 
@@ -211,17 +211,18 @@ const consentLabels = {
 
 const exampleRecovery = "Free 데이터베이스 복구용 사본 최대 7일";
 
-function exampleNotice({ cloudflare, resend } = exampleTerms, date = testPolicy) {
+function exampleNotice({ oracle, resend } = exampleTerms, date = testPolicy) {
   return '<p>시행일 <time datetime="' + date + '">' + date + '</time></p>'
-    + '<p>수집과 이용 안내. 거부와 철회 방법.</p>'
-    + '<p>sar@cloudflare.com <span id="cloudflare-terms">' + cloudflare + '</span></p>'
+    + '<p>수집과 이용 안내. 동의 후 확인 요청부터 일본으로 IP와 경로 전송. 거부와 철회 방법.</p>'
+    + '<p>hosting@example.org <span id="oracle-terms">' + oracle + '</span></p>'
     + '<p>support@resend.com <span id="resend-terms">' + resend + '</span></p>'
-    + '<table><tbody><tr><td>가상국</td><td>' + exampleRecovery + '</td></tr>'
+    + '<table><tbody><tr><td>일본</td><td>' + exampleRecovery + '</td></tr>'
     + '<tr><td>시험국</td><td>발송일부터 30일</td></tr></tbody></table>';
 }
 
 function withApproval(source, block) {
-  return source.replace(/^const approvedNotice = .*;$/m, () => "const approvedNotice = " + JSON.stringify(block) + ";");
+  return source.replace('const intakeOrigin = "";', 'const intakeOrigin = "https://intake.example.org";')
+    .replace(/^const approvedNotice = .*;$/m, () => "const approvedNotice = " + JSON.stringify(block) + ";");
 }
 
 function checkNotice(html, policy, source) {
@@ -243,7 +244,7 @@ function checkNotice(html, policy, source) {
   assert.equal(policy.split('id="promotion-notice"').length, 2);
   const screen = applicationScreen(open, date, content, source);
   for (const page of [announcement, agreements]) {
-    for (const provider of ["cloudflare", "resend"]) assert.equal(page.split('id="' + provider + '-terms"').length, 2);
+    for (const provider of [date ? "oracle" : "cloudflare", "resend"]) assert.equal(page.split('id="' + provider + '-terms"').length, 2);
   }
   if (!date && !screen.approvedNotice) {
     assert.equal(open, "false");
@@ -268,7 +269,7 @@ function checkNotice(html, policy, source) {
     assert.equal(page.split('id="application-notice"').length, 2);
     assert.equal(page.split("<table").length, content.split("<table").length);
   }
-  for (const [provider, contact] of [["cloudflare", "sar@cloudflare.com"], ["resend", "support@resend.com"]]) {
+  for (const [provider, contact] of [["oracle", "hosting@example.org"], ["resend", "support@resend.com"]]) {
     const marker = 'id="' + provider + '-terms">';
     assert.ok(content.includes(marker));
     const before = content.split(marker)[0];
@@ -294,7 +295,7 @@ function applicationScreen(open, effective, content, source, fetch, check = () =
     reportValidity: () => elements.consent.checked && elements.transfer.checked,
   };
   const ids = { "application-notice": { innerHTML: content } };
-  for (const id of ["cloudflare-terms", "resend-terms"]) {
+  for (const id of ["oracle-terms", "resend-terms"]) {
     ids[id] = { textContent: content.split('id="' + id + '">')[1]?.split("</span>")[0] || "" };
   }
   const review = require("node:vm").runInNewContext(source + "\n({ approvedNotice, noticeReady, consents })", {
@@ -344,7 +345,7 @@ test("the approved explanation and transfer table precede both opt-ins", () => {
   const form = formPage.replace(/<section id="application-notice">[\s\S]*?<\/section>/, block)
     .replace(/name="policy" value="[^"]*"/, 'name="policy" value="' + testPolicy + '"');
   const policy = '<h3 id="promotion-notice" data-effective="' + testPolicy + '">공지</h3>' + block;
-  const { cloudflare, resend } = exampleTerms;
+  const { oracle, resend } = exampleTerms;
   for (const open of ["false", "true"]) {
     const html = form.replace(/data-open="\w+"/, 'data-open="' + open + '"');
     checkNotice(html, policy, source);
@@ -354,8 +355,8 @@ test("the approved explanation and transfer table precede both opt-ins", () => {
     for (const changed of [
       approved.replace("7일", "30일"), approved.replace("발송일부터 30일</td>", "발송일부터 7일</td>"),
       approved.replace(/<table>.*<\/table>/, ""), approved.replace(/<p>수집.*?<\/p>/, ""),
-      approved.replace("<td>가상국</td>", "<td>미정</td>"),
-      exampleNotice({ cloudflare: resend, resend }), exampleNotice({ cloudflare: resend, resend: cloudflare }),
+      approved.replace("<td>일본</td>", "<td>미정</td>"),
+      exampleNotice({ oracle: resend, resend }), exampleNotice({ oracle: resend, resend: oracle }),
     ]) {
       assert.throws(() => checkNotice(html.replace(approved, changed), policy, source));
       assert.throws(() => checkNotice(html, policy.replace(approved, changed), source));
@@ -370,7 +371,7 @@ test("the approved explanation and transfer table precede both opt-ins", () => {
 });
 
 test("promotion applications only submit after explicit activation", async () => {
-  const { cloudflare, resend } = exampleTerms;
+  const { oracle, resend } = exampleTerms;
   const reviewed = withApproval(formScript, exampleNotice());
   for (const date of [today(1), "2000-02-31"]) {
     const content = exampleNotice(exampleTerms, date);
@@ -380,18 +381,21 @@ test("promotion applications only submit after explicit activation", async () =>
   }
   for (const content of [
     exampleNotice().replace(/<table>.*<\/table>/, ""),
+    exampleNotice().replace("IP", ""),
+    exampleNotice().replace("경로", ""),
+    exampleNotice().replace("이전 국가 일본", "이전 국가 시험국"),
     exampleNotice().replace(exampleRecovery, " "),
     exampleNotice().replace(exampleRecovery, "미정"),
   ]) {
     assert.equal(applicationScreen("true", testPolicy, content, withApproval(formScript, content)).button.disabled, true);
   }
   for (const invalid of [
-    { cloudflare: resend, resend: cloudflare },
-    { cloudflare, resend: cloudflare },
-    { cloudflare: cloudflare.replace("가상국", "미정"), resend },
-    { cloudflare, resend: resend.replace("30일", "미정") },
-    { cloudflare: cloudflare.replace("30일", "7일"), resend },
-    { cloudflare, resend: resend.replace("30일", "7일") },
+    { oracle: resend, resend: oracle },
+    { oracle, resend: oracle },
+    { oracle: oracle.replace("일본", "미정"), resend },
+    { oracle, resend: resend.replace("30일", "미정") },
+    { oracle: oracle.replace("30일", "7일"), resend },
+    { oracle, resend: resend.replace("30일", "7일") },
   ]) {
     const invalidSource = withApproval(formScript, exampleNotice(invalid));
     assert.equal(applicationScreen("true", testPolicy, exampleNotice(invalid), invalidSource).button.disabled, true);
@@ -399,12 +403,12 @@ test("promotion applications only submit after explicit activation", async () =>
   for (const [open, effective, terms, enabled] of [
     [undefined, testPolicy, exampleTerms, false], ["false", testPolicy, exampleTerms, false],
     ["true", undefined, exampleTerms, false], ["true", today(1), exampleTerms, false],
-    ["true", "2000-02-31", exampleTerms, false], ["true", testPolicy, { cloudflare, resend: "" }, false],
-    ["true", testPolicy, { cloudflare: resend, resend: cloudflare }, false],
-    ["true", testPolicy, { cloudflare: cloudflare.replace("가상국", "시험국"), resend }, false],
-    ["true", testPolicy, { cloudflare, resend: resend.replace("30일", "12일") }, false],
-    ["true", testPolicy, { cloudflare, resend: cloudflare }, false],
-    ["true", testPolicy, { cloudflare: "미정", resend }, false],
+    ["true", "2000-02-31", exampleTerms, false], ["true", testPolicy, { oracle, resend: "" }, false],
+    ["true", testPolicy, { oracle: resend, resend: oracle }, false],
+    ["true", testPolicy, { oracle: oracle.replace("일본", "시험국"), resend }, false],
+    ["true", testPolicy, { oracle, resend: resend.replace("30일", "12일") }, false],
+    ["true", testPolicy, { oracle, resend: oracle }, false],
+    ["true", testPolicy, { oracle: "미정", resend }, false],
     ["true", testPolicy, exampleTerms, true],
   ]) {
     let calls = 0, checks = 0;
@@ -1998,7 +2002,9 @@ test("only a successful fresh intake check can precede a valid submission", asyn
   const screen = applicationScreen("true", testPolicy, exampleNotice(), source,
     (_, options) => posts.push(options), (url, options) => {
       checks.push(url);
+      assert.equal(url.origin, "https://intake.example.org");
       assert.equal(url.pathname, "/intake");
+      assert.equal(options.mode, "cors");
       assert.equal(url.search, "");
       assert.equal(options.body, undefined);
       assert.equal(options.credentials, "omit");
@@ -2008,6 +2014,9 @@ test("only a successful fresh intake check can precede a valid submission", asyn
       return responses.shift()();
     });
   const submit = () => screen.listeners.submit({ preventDefault() {} });
+  screen.elements.consent.checked = false;
+  await submit();
+  screen.elements.consent.checked = true;
   screen.elements.transfer.checked = false;
   await submit();
   assert.equal(checks.length, 0);
@@ -2058,6 +2067,25 @@ test("an old intake response cannot send after editing or leaving the page", asy
     await first;
     assert.equal(checks, 1);
     assert.equal(posts, 0);
+  }
+});
+
+test("a stale notice or missing consent cannot send even the first request abroad", async () => {
+  for (const change of [
+    screen => { screen.elements.consent.checked = false; },
+    screen => { screen.elements.transfer.checked = false; },
+    screen => { screen.form.dataset.open = "false"; },
+    screen => { screen.elements.policy.value = ""; },
+    screen => { screen.ids["application-notice"].innerHTML = ""; },
+  ]) {
+    let calls = 0;
+    const screen = applicationScreen("true", testPolicy, exampleNotice(), withApproval(formScript, exampleNotice()),
+      () => calls++, () => { calls++; return metadata(); });
+    screen.listeners.input({ target: screen.elements.title });
+    assert.equal(calls, 0);
+    change(screen);
+    await screen.listeners.submit({ preventDefault() {} });
+    assert.equal(calls, 0);
   }
 });
 

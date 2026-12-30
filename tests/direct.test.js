@@ -1,0 +1,311 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { randomBytes } = require("node:crypto");
+
+const origin = "https://intake.example.org";
+const date = "2000-01-01";
+const formOrigin = "https://linkhu.nageunelab.com";
+const notice = { origin, date };
+const today = () => new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10);
+const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAQAAAABCAYAAAD5PA/NAAAADElEQVR4AWJiQAMAAAAA//+ooHklAAAABklEQVQDAAAzAAMJRmEdAAAAAElFTkSuQmCC", "base64");
+
+function application(generation, changes = {}) {
+  const form = new FormData();
+  const data = { generation, title: "동아리", category: "동아리", url: "https://example.org",
+    description: "소개", start: today(), end: today(), email: "test@example.org",
+    image: new Blob([png], { type: "image/png" }), consent: "yes", transfer: "yes", policy: date, ...changes };
+  for (const [name, value] of Object.entries(data)) form.set(name, value);
+  return form;
+}
+
+async function fixture(t, approved = notice, enabled = true) {
+  const { openStore, createApp } = await import("../server/direct.mjs");
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "direct-")));
+  const mail = [];
+  const config = { ORIGIN: origin, ADMIN_IP: "127.0.0.1", ADMIN_TOKEN: randomBytes(32).toString("hex"),
+    PROMOTIONS_ENABLED: String(enabled), PROMOTIONS_POLICY_DATE: date, MAIL_FROM: "sender@example.org",
+    RESEND_API_KEY: randomBytes(32).toString("hex") };
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(url, "https://api.resend.com/emails");
+    mail.push({ ...JSON.parse(options.body), key: options.headers["Idempotency-Key"] });
+    return Response.json({ id: "accepted" });
+  });
+  const f = { config, mail, dir };
+  t.after(() => { f.store?.db.close(); fs.rmSync(dir, { recursive: true }); });
+  f.start = async init => {
+    f.store?.db.close();
+    f.store = openStore(dir, init);
+    f.app = await createApp(f.store, config, approved);
+  };
+  await f.start(true);
+  f.call = (route, body, ip = config.ADMIN_IP, headers = {}) => {
+    const source = ["/intake", "/applications"].includes(route) ? { Origin: formOrigin } : { "X-LinKHU": "1", Origin: origin };
+    return f.app.handle(new Request(origin + route, {
+      method: body === undefined ? "GET" : "POST", body, headers: { ...source, ...headers },
+    }), ip);
+  };
+  f.admin = (route, body) => f.call("/admin" + route, body, config.ADMIN_IP, { Authorization: "Bearer " + config.ADMIN_TOKEN });
+  f.generation = async () => (await (await f.call("/intake")).json()).generation;
+  return f;
+}
+
+test("direct server cannot open intake with the old preview or disclose files", async t => {
+  const f = await fixture(t, null);
+  for (const route of ["/intake", "/applications"]) {
+    assert.equal((await f.call(route, route === "/intake" ? undefined : application("x"))).status, 503);
+  }
+  assert.equal(f.mail.length, 0);
+  assert.equal((await f.call("/promote/")).status, 404);
+  for (const route of ["/db.sqlite", "/server/direct.mjs", "/workers/promotions.sql", "/promote/?a", "/promotions"]) {
+    assert.equal((await f.call(route)).status, 404);
+  }
+});
+
+test("direct receipt, confidential review, status, stop, erase and stale generation", async t => {
+  const f = await fixture(t);
+  const g = await f.generation();
+  assert.match(g, /^[a-f0-9]{32}$/);
+  const responses = await Promise.all([0, 1].map(() => f.call("/applications", application(g))));
+  assert.deepEqual(responses.map(r => r.status).sort(), [200, 201]);
+  const [{ id }, again] = await Promise.all(responses.map(r => r.json()));
+  assert.equal(again.id, id);
+  assert.equal(f.mail.length, 1);
+  const link = f.mail[0].text.split("\n").at(-1);
+  assert.ok(link.startsWith(origin + "/promote/status/#"));
+  const token = link.split("#")[1];
+  await f.start(false);
+  assert.equal((await f.call("/admin")).status, 401);
+  assert.equal((await f.call("/admin", undefined, "192.0.2.1", {
+    Authorization: "Bearer " + f.config.ADMIN_TOKEN, "X-Forwarded-For": "127.0.0.1",
+  })).status, 403);
+  assert.deepEqual(Buffer.from(await (await f.admin("/" + id + "/image")).arrayBuffer()), png);
+  assert.equal((await f.admin("/" + id + "/review", "")).status, 204);
+  assert.equal((await f.admin("/" + id + "/reject", "시험 사유")).status, 204);
+  assert.equal(f.mail.length, 2);
+  assert.equal((await (await f.call("/status", token)).json()).reason, "시험 사유");
+  const { received } = await (await f.admin("/" + id)).json();
+  assert.equal(f.store.restrict(id, received + 1, "stopped"), 0);
+  assert.equal(f.store.restrict(id, received, "stopped"), 1);
+  assert.equal((await f.call("/status", token)).status, 404);
+  assert.equal((await f.admin("/" + id + "/image")).status, 404);
+  assert.equal((await f.call("/applications", application(g))).status, 409);
+  assert.equal(f.store.erase(id, received), 1);
+  assert.notEqual(await f.generation(), g);
+  assert.equal((await f.call("/applications", application(g))).status, 409);
+  assert.equal(f.mail.length, 2);
+  for (const table of ["applications", "originals", "notifications"]) {
+    assert.equal(f.store.db.prepare("SELECT count(*) n FROM " + table).get().n, 0);
+  }
+});
+
+test("direct pages and APIs isolate the two allowed origins and limit only the socket peer", async t => {
+  const f = await fixture(t);
+  const visitor = "192.0.2.2";
+  for (const route of ["/promote/admin/", "/promote/admin/admin.js", "/admin"]) {
+    assert.equal((await f.call(route, undefined, visitor, { "X-Forwarded-For": f.config.ADMIN_IP })).status, 403);
+  }
+  for (const route of ["/promote/status/", "/promote/admin/"]) {
+    const response = await f.call(route);
+    assert.equal(response.headers.get("Referrer-Policy"), "no-referrer");
+    assert.match(response.headers.get("Content-Security-Policy"), /connect-src 'self'/);
+    assert.equal(response.headers.get("Access-Control-Allow-Origin"), null);
+    const html = await response.text();
+    assert.match(html, /data-direct/);
+    for (const [, src] of html.matchAll(/<(?:link|script|img) [^>]*(?:src|href)="([^"]+)"/g)) {
+      const asset = new URL(src, origin + route);
+      assert.equal(asset.origin, origin);
+      assert.equal((await f.call(asset.pathname)).status, 200);
+    }
+  }
+  assert.equal((await f.call("/intake", undefined, visitor, { Origin: origin })).status, 403);
+  assert.equal((await f.call("/applications", application("x"), visitor, { Origin: "null" })).status, 403);
+  assert.equal((await f.call("/status", "x", visitor, { Origin: formOrigin })).status, 403);
+  assert.equal((await f.call("/status", "x", visitor, { Origin: "null", "Sec-Fetch-Site": "same-origin" })).status, 404);
+  assert.equal((await f.call("/status", "x", visitor, { "X-LinKHU": "" })).status, 403);
+  for (let i = 0; i < 6; i++) {
+    const res = await f.call("/intake", undefined, visitor, { "CF-Connecting-IP": "192.0.2." + i });
+    assert.equal(res.status, i === 5 ? 429 : 200);
+    assert.equal(res.headers.get("Access-Control-Allow-Origin"), formOrigin);
+    assert.equal(res.headers.get("Cache-Control"), "no-store");
+  }
+  assert.equal((await f.call("/status", "x", visitor)).status, 404);
+  assert.equal(f.mail.length, 0);
+});
+
+test("direct storage fails closed on missing, public or inconsistent files and incomplete writes", async t => {
+  const { openStore } = await import("../server/direct.mjs");
+  const f = await fixture(t);
+  assert.throws(() => openStore(f.dir, true));
+  const g = await f.generation();
+  const { db } = f.store;
+  db.exec("CREATE TRIGGER fault BEFORE INSERT ON originals BEGIN SELECT raise(ABORT, 'fault'); END");
+  assert.equal((await f.call("/applications", application(g))).status, 503);
+  assert.equal(f.mail.length, 0);
+  for (const table of ["applications", "notifications", "originals"]) {
+    assert.equal(db.prepare("SELECT count(*) n FROM " + table).get().n, 0);
+  }
+  db.exec("DROP TRIGGER fault");
+  assert.equal((await f.call("/applications", application(g))).status, 201);
+  db.exec("DELETE FROM originals");
+  db.close();
+  f.store = null;
+  assert.throws(() => openStore(f.dir), /Invalid promotion/);
+  const file = path.join(f.dir, "intake.sqlite");
+  fs.chmodSync(file, 0o644);
+  assert.throws(() => openStore(f.dir), /Private database/);
+  fs.unlinkSync(file);
+  assert.throws(() => openStore(f.dir), { code: "ENOENT" });
+});
+
+function chunk(type, payload) {
+  const { crc32 } = require("node:zlib");
+  const bytes = Buffer.alloc(12 + payload.length);
+  bytes.writeUInt32BE(payload.length);
+  bytes.write(type, 4);
+  payload.copy(bytes, 8);
+  bytes.writeUInt32BE(crc32(bytes.subarray(4, -4)), bytes.length - 4);
+  return bytes;
+}
+
+test("2 MiB originals, bounded approval, withdrawal and restart expiry use the same private database", async t => {
+  const f = await fixture(t);
+  const g = await f.generation();
+  const upload = size => new Blob([png.subarray(0, 33), chunk("tEXt", Buffer.alloc(size - png.length - 12)), png.subarray(33)], { type: "image/png" });
+  assert.equal((await f.call("/applications", application(g, { image: upload(2097153) }))).status, 400);
+  const res = await f.call("/applications", application(g, { image: upload(2097152) }));
+  assert.equal(res.status, 201);
+  const { id } = await res.json();
+  const { db } = f.store;
+  const row = db.prepare("SELECT * FROM applications").get();
+  assert.equal(row.expires - row.received, 30 * 86400000);
+  assert.equal((await (await f.admin("/" + id + "/image")).arrayBuffer()).byteLength, 2097152);
+  assert.equal((await f.admin("/" + id + "/review", "")).status, 204);
+  const clean = Buffer.concat([png.subarray(0, 8), chunk("IHDR", Buffer.from("00000440000001100806000000", "hex")),
+    chunk("IDAT", require("node:zlib").deflateSync(Buffer.alloc(4353 * 272))), png.subarray(-12)]);
+  const approve = size => {
+    const form = new FormData();
+    form.set("start", today());
+    form.set("end", today());
+    form.set("image", new Blob([clean.subarray(0, 33), chunk("tEXt", Buffer.alloc(size - clean.length - 12)),
+      clean.subarray(33)], { type: "image/png" }));
+    return f.admin("/" + id + "/approve", form);
+  };
+  assert.equal((await approve(1400001)).status, 415);
+  assert.equal(f.mail.length, 1);
+  assert.equal((await approve(1400000)).status, 204);
+  assert.equal(db.prepare("SELECT publication FROM applications").get().publication, clean.toString("base64"));
+  assert.equal((await (await f.call("/status", row.token)).json()).state, "approved");
+  assert.equal(f.store.restrict(id, row.received, "publication"), 1);
+  assert.equal(f.store.erase(id, row.received), 0);
+  assert.equal((await f.admin("/" + id + "/withdraw", "")).status, 204);
+  assert.equal(f.mail.length, 3);
+  assert.equal(db.prepare("SELECT publication FROM applications").get().publication, null);
+  db.exec("UPDATE applications SET expires=0");
+  assert.equal((await f.call("/status", row.token)).status, 404);
+  await f.start(false);
+  for (const table of ["applications", "notifications", "originals"]) {
+    assert.equal(f.store.db.prepare("SELECT count(*) n FROM " + table).get().n, 0);
+  }
+  assert.equal(await f.generation(), g);
+});
+
+test("direct retries preserve uncertainty, the idempotency key and the hold on early deletion", async t => {
+  const f = await fixture(t);
+  const g = await f.generation();
+  const attempts = [];
+  globalThis.fetch.mock.mockImplementation(async (_, options) => {
+    attempts.push([options.headers["Idempotency-Key"], options.body]);
+    if (attempts.length === 1) throw Error("offline");
+    return new Response(null, { status: 429 });
+  });
+  const { id } = await (await f.call("/applications", application(g))).json();
+  await f.start(false);
+  assert.equal((await f.call("/applications", application(g))).status, 200);
+  assert.equal(attempts.length, 1);
+  assert.equal((await f.admin("/" + id + "/retry/received", "")).status, 502);
+  assert.equal(attempts.length, 2);
+  assert.deepEqual(attempts[0], attempts[1]);
+  const { received, mail } = await (await f.admin("/" + id)).json();
+  assert.equal(mail[0].state, "unknown");
+  assert.equal(f.store.restrict(id, received, "stopped"), 1);
+  assert.equal((await f.admin("/" + id + "/retry/received", "")).status, 404);
+  assert.equal(f.store.erase(id, received), 0);
+  assert.equal(attempts.length, 2);
+  f.store.db.exec("UPDATE applications SET expires=0");
+  await f.app.expire();
+  assert.notEqual(await f.generation(), g);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM originals").get().n, 0);
+});
+
+test("parallel direct submissions enforce the active quota without orphan images", async t => {
+  const f = await fixture(t);
+  const g = await f.generation();
+  const post = title => f.call("/applications", application(g, { title }));
+  const res = await Promise.all(["A", "B", "C", "D"].map(post));
+  assert.deepEqual(res.map(r => r.status).sort(), [201, 201, 201, 429]);
+  const { db } = f.store;
+  const { id, received } = db.prepare("SELECT id, received FROM applications LIMIT 1").get();
+  assert.equal(f.store.restrict(id, received, "publication"), 1);
+  assert.equal((await post("E")).status, 429);
+  assert.equal(f.store.restrict(id, received, "stopped"), 1);
+  await f.start(false);
+  assert.equal((await post("E")).status, 201);
+  assert.equal((await post("F")).status, 429);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM originals").get().n, 4);
+  assert.equal(f.mail.length, 4);
+});
+
+test("configuration cannot replace the reviewed origin and effective date", async t => {
+  const { createApp } = await import("../server/direct.mjs");
+  const f = await fixture(t);
+  for (const [settings, approval] of [
+    [{}, null], [{}, { origin: formOrigin, date }], [{ PROMOTIONS_POLICY_DATE: "2000-01-02" }, notice],
+    [{ PROMOTIONS_ENABLED: "false" }, notice], [{ RESEND_API_KEY: "" }, notice],
+    [{ PROMOTIONS_POLICY_DATE: "2999-01-01" }, { origin, date: "2999-01-01" }],
+  ]) {
+    f.app = await createApp(f.store, { ...f.config, ...settings }, approval);
+    assert.equal((await f.call("/intake")).status, 503);
+    assert.equal((await f.call("/applications", application("x"))).status, 503);
+  }
+  assert.equal(f.mail.length, 0);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM applications").get().n, 0);
+  await assert.rejects(createApp(f.store, { ...f.config, ORIGIN: "http://example.org" }, notice));
+  await assert.rejects(createApp(f.store, { ...f.config, ADMIN_TOKEN: "" }, notice));
+});
+
+test("the HTTP adapter accepts browser multipart without trusting a forwarded address or host", async t => {
+  const { listener } = await import("../server/direct.mjs");
+  const { createServer } = require("node:http");
+  const { Duplex } = require("node:stream");
+  const { once } = require("node:events");
+  const f = await fixture(t);
+  const server = createServer(listener(f.app));
+  // Feed the real HTTP parser without opening a port or requiring a certificate.
+  async function request(line, headers, bytes = Buffer.alloc(0)) {
+    const chunks = [];
+    const socket = new Duplex({
+      read() {},
+      write(data, encoding, done) { chunks.push(Buffer.from(data)); done(); },
+    });
+    socket.remoteAddress = "192.0.2.3";
+    const finished = once(socket, "finish");
+    server.emit("connection", socket);
+    socket.push(Buffer.from(line + " HTTP/1.1\r\nConnection: close\r\n" + headers + "\r\n\r\n"));
+    if (bytes.length) socket.push(bytes);
+    await finished;
+    socket.destroy();
+    return Buffer.concat(chunks).toString();
+  }
+  const host = "Host: intake.example.org";
+  assert.match(await request("GET /intake", "Host: other.example.org"), /^HTTP\/1.1 400/);
+  assert.match(await request("GET /promote/admin/", host + "\r\nX-Forwarded-For: 127.0.0.1"), /^HTTP\/1.1 403/);
+  const body = new Response(application(await f.generation()));
+  const bytes = Buffer.from(await body.arrayBuffer());
+  const response = await request("POST /applications", [host, "Origin: " + formOrigin,
+    "Content-Type: " + body.headers.get("Content-Type"), "Content-Length: " + bytes.length].join("\r\n"), bytes);
+  assert.match(response, /^HTTP\/1.1 201/);
+  assert.equal(f.mail.length, 1);
+});

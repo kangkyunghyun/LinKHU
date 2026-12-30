@@ -132,13 +132,13 @@ const labels = {
   received: "접수", approved: "승인", rejected: "반려", withdrawn: "승인 철회",
 };
 
-function message(row, event) {
+function message(row, event, site) {
   const lines = [`홍보 신청을 접수했습니다. 운영자가 검토한 뒤 결과를 이메일로 안내합니다.`];
   if (event === "approved") lines[0] = `홍보 신청을 승인했습니다. 승인 기간은 ${row.approved_start}부터 ${row.approved_end}까지입니다(한국 시간). 외부 배너를 지원하는 확장 버전에서만 표시할 수 있으며 실제 노출은 보장되지 않습니다.`;
   if (event === "rejected") lines[0] = `홍보 신청을 반려했습니다.\n사유\n${row.reason}`;
   if (event === "withdrawn") lines[0] = "홍보 신청 승인을 철회했습니다.";
   lines.push(`접수 번호 ${row.id.slice(0, 12)}`, "아래 링크에서 접수일부터 최대 30일간 상태를 확인할 수 있습니다. 조회는 더 일찍 종료될 수 있습니다. 다른 사람에게 공유하지 마세요.",
-    `${origin}/promote/status/#${row.token}`);
+    `${site}/promote/status/#${row.token}`);
   return lines.join("\n\n");
 }
 
@@ -149,7 +149,7 @@ function currentPolicy(env, policy) {
   return typeof policy === "string" && policy === env.PROMOTIONS_POLICY_DATE && validDate(policy) && policy <= date();
 }
 
-function mailEnabled(env) {
+export function mailEnabled(env) {
   return env.PROMOTIONS_ENABLED === "true" && currentPolicy(env, env.PROMOTIONS_POLICY_DATE)
     && typeof env.RESEND_API_KEY === "string"
     && /^[!-~]+$/.test(env.RESEND_API_KEY) && typeof env.MAIL_FROM === "string" && mailAddress.test(env.MAIL_FROM);
@@ -164,7 +164,7 @@ function available(env, id) {
 function mailBody(env, row, event) {
   return JSON.stringify({
     from: env.MAIL_FROM, to: [row.email], subject: `[LinKHU] 홍보 신청 ${labels[event]} 안내`,
-    text: message(row, event),
+    text: message(row, event, env.DIRECT_ORIGIN || origin),
   });
 }
 
@@ -289,7 +289,7 @@ async function intakeGeneration(env) {
 async function apply(request, env, ctx) {
   const policy = env.PROMOTIONS_POLICY_DATE;
   if (!mailEnabled(env) || typeof env.ADMIN_TOKEN !== "string" || !/^[a-f0-9]{64}$/.test(env.ADMIN_TOKEN)) return reply(503);
-  if (!["get", "put", "delete"].every(method => typeof env.APPLICATIONS?.[method] === "function")) return reply(503);
+  if (!env.DIRECT_ORIGIN && !["get", "put", "delete"].every(method => typeof env.APPLICATIONS?.[method] === "function")) return reply(503);
   const generation = await intakeGeneration(env);
   if (request.method === "GET") return reply(200, { policy, generation });
   const form = await multipart(request);
@@ -350,11 +350,12 @@ async function apply(request, env, ctx) {
   const token = random();
   // Unique KV keys avoid overwriting a concurrent winner or extending its expiry.
   const discard = () => {
+    if (env.DIRECT_ORIGIN) return;
     const cleanup = discardOriginal(env.APPLICATIONS, id);
     return ctx ? ctx.waitUntil(cleanup) : cleanup;
   };
   try {
-    await env.APPLICATIONS.put(id, bytes.buffer, { expiration: Math.floor(expires / 1000) });
+    if (!env.DIRECT_ORIGIN) await env.APPLICATIONS.put(id, bytes.buffer, { expiration: Math.floor(expires / 1000) });
   } catch {
     // No INSERT was issued for this key, even if KV stored the bytes.
     await discard();
@@ -363,7 +364,7 @@ async function apply(request, env, ctx) {
   let inserted;
   let failure;
   try {
-    inserted = await env.DB.prepare(`INSERT INTO applications
+    const insert = env.DB.prepare(`INSERT INTO applications
       (id, fingerprint, token, received, expires, title, category, url, description, email,
        start, end, consent, transfer, mime, original_hash, policy)
       SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE
@@ -372,7 +373,8 @@ async function apply(request, env, ctx) {
       ON CONFLICT(fingerprint) DO NOTHING RETURNING id`)
       .bind(id, fingerprint, token, received, expires, entry.title, entry.category, entry.url,
         entry.description, entry.email, entry.start, entry.end, entry.consent, entry.transfer,
-        image.type, hash, policy, entry.email, received - day, generation).first();
+        image.type, hash, policy, entry.email, received - day, generation);
+    inserted = env.DIRECT_ORIGIN ? env.APPLICATIONS.save(insert, id, bytes) : await insert.first();
   } catch (error) {
     // SQLite's primary result code 19 and D1's explicit SQLITE_CONSTRAINT
     // indicate a rejection for this INSERT. Unknown errors may still commit.
@@ -467,7 +469,9 @@ function authorized(request, env) {
   const supplied = request.headers.get("Authorization");
   return typeof secret === "string" && /^[a-f0-9]{64}$/.test(secret)
     && /^Bearer [a-f0-9]{64}$/.test(supplied)
-    && crypto.subtle.timingSafeEqual(encoder.encode(supplied.slice(7)), encoder.encode(secret));
+    && (env.timingSafeEqual
+      ? env.timingSafeEqual(encoder.encode(supplied.slice(7)), encoder.encode(secret))
+      : crypto.subtle.timingSafeEqual(encoder.encode(supplied.slice(7)), encoder.encode(secret)));
 }
 
 async function detail(env, row) {
@@ -601,14 +605,14 @@ export default {
       if (search) return reply(404);
       const feed = pathname.match(/^\/promotions(?:\/(p-[0-9a-f]{32})\.png)?$/);
       if (feed) return await published(request, env, feed[1]);
-      if (request.headers.get("Origin") !== origin) return new Response(null, { status: 403 });
+      if (request.headers.get("Origin") !== (env.DIRECT_ORIGIN || origin)) return new Response(null, { status: 403 });
       const route = pathname.match(/^\/admin(?:\/([a-f0-9]{64})(?:\/(image|review|approve|reject|withdraw|retry\/(received|approved|rejected|withdrawn)))?)?$/);
       if (!route && !["/applications", "/status", "/intake"].includes(pathname)) return reply(404);
       if (request.method === "OPTIONS") return reply(204);
       if (route) return await admin(request, env, route);
       if (request.method !== (pathname === "/intake" ? "GET" : "POST")) return reply(405);
       const { success } = await env.RATE_LIMITER.limit({
-        key: pathname + ":" + (request.headers.get("CF-Connecting-IP") || "unknown"),
+        key: pathname + ":" + (env.peer || request.headers.get("CF-Connecting-IP") || "unknown"),
       });
       if (!success) return reply(429);
       return pathname === "/status" ? await status(request, env) : await apply(request, env, ctx);

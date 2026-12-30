@@ -6,9 +6,11 @@ export const states = {
 export const get = (id) => document.getElementById(id);
 
 export async function api(path, body, token) {
-  const response = await fetch("https://linkhu-promotions.nageunelab.workers.dev/" + path, {
+  if (!document.documentElement.hasAttribute("data-direct")) throw 503;
+  const response = await fetch("/" + path, {
+    mode: "same-origin",
     method: body === undefined ? "GET" : "POST", body,
-    headers: token ? { Authorization: "Bearer " + token } : {},
+    headers: { "X-LinKHU": "1", ...(token ? { Authorization: "Bearer " + token } : {}) },
     credentials: "omit", referrerPolicy: "no-referrer", redirect: "error",
     cache: "no-store", signal: AbortSignal.timeout(30000),
   });
