@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, lstatSync, openSync, readdirSync, readSync, realpathSync } from "node:fs";
 import { isIP } from "node:net";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const auditSchema = `
 CREATE TABLE audit.events (
@@ -61,11 +61,27 @@ export function privateFile(path, init, approved) {
   };
 }
 
+export function separate(...dirs) {
+  const paths = dirs.map(dir => {
+    const canonical = resolve(dir);
+    if (!isAbsolute(dir) || realpathSync.native(dir) !== canonical) throw Error("Private storage required");
+    return canonical;
+  });
+  // In both directions, distinct trees must leave the starting directory.
+  for (const [i, from] of paths.entries()) {
+    if (paths.some((to, j) => i !== j && relative(from, to).split(sep)[0] !== "..")) {
+      throw Error("Separate storage required");
+    }
+  }
+}
+
 // Compare with independently approved, quiescent files. Never auto-pin a restored pair.
-export function storage(dir, init, config) {
+export function storage(dir, init, config, ...destinations) {
   const { AUDIT_DIR: audit, OPERATOR_ID: actor, CLI_IP: peer, AUDIT_YEARS: years } = config;
-  if (!/^op-[a-z0-9]{1,32}$/.test(actor) || !isIP(peer) || peer.includes("%") || !["1", "2"].includes(years)
-    || !audit || dir === audit || audit.startsWith(dir + "/") || dir.startsWith(audit + "/")) throw Error("Operator configuration required");
+  if (!/^op-[a-z0-9]{1,32}$/.test(actor) || !isIP(peer) || peer.includes("%") || !["1", "2"].includes(years)) {
+    throw Error("Operator configuration required");
+  }
+  separate(dir, audit, ...destinations);
   const paths = [join(dir, "intake.sqlite"), join(audit, "audit.sqlite")];
   if (init) {
     paths.forEach(requireClean);

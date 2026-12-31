@@ -1886,3 +1886,86 @@ for (const crash of [false, true]) {
     }
   });
 }
+
+test("handoff rejects equivalent and nested directories before writing, but allows prefix siblings", async t => {
+  const f = await fixture(t);
+  const { env, run, close, digest, scratch } = offline(t, f);
+  close();
+  const root = scratch();
+  const audit = path.join(root, "records");
+  const child = path.join(audit, "out");
+  const sibling = path.join(root, "records-next");
+  const alias = path.join(root, "alias");
+  for (const dir of [audit, child, sibling]) fs.mkdirSync(dir, { mode: 0o700 });
+  fs.copyFileSync(path.join(env.AUDIT_DIR, "audit.sqlite"), path.join(audit, "audit.sqlite"));
+  fs.symlinkSync(audit, alias);
+  const before = fs.readdirSync(root, { recursive: true }).sort();
+  function reject(source, destination) {
+    run("export", false, { AUDIT_DIR: source, HANDOFF_DIR: destination });
+    assert.deepEqual(fs.readdirSync(root, { recursive: true }).sort(), before);
+  }
+  for (const source of [audit, audit + "/", audit + "///", audit + "/.", child + "/.."]) {
+    reject(source, child);
+    reject(source, audit + "//.");
+    reject(source, audit + "//./out/");
+    reject(source, root + "/");
+  }
+  reject(audit, alias + "/out");
+  reject(audit, alias + "/../records-next/../records/out");
+  reject(audit, "relative");
+  reject(alias + "/", sibling);
+  reject(audit, alias + "/../alias/out");
+  const alternate = path.join(root, "RECORDS");
+  if (fs.existsSync(alternate)) reject(alternate, child);
+  fs.chmodSync(sibling, 0o755);
+  reject(audit, sibling);
+  fs.chmodSync(sibling, 0o700);
+  run("export", true, { AUDIT_DIR: audit + "//.", HANDOFF_DIR: sibling + "/" });
+  assert.deepEqual(fs.readdirSync(sibling), ["events.sqlite"]);
+  assert.equal(digest(path.join(audit, "audit.sqlite")), env.AUDIT_SHA256);
+  assert.equal(digest(path.join(f.dir, "intake.sqlite")), env.DATA_SHA256);
+});
+
+test("storage, receipt and rotation check both directions of directory containment", async t => {
+  const { openStore } = await import("../server/store.mjs");
+  const f = await fixture(t);
+  const { env, run, close, digest, scratch } = offline(t, f);
+  const rows = close();
+  const parent = scratch();
+  const nested = path.join(parent, "nested");
+  fs.mkdirSync(nested, { mode: 0o700 });
+  for (const [data, audit] of [[parent + "/", nested], [nested, parent + "//."], [nested, nested + "/"]]) {
+    assert.throws(() => openStore(data, true, { ...f.config, AUDIT_DIR: audit }));
+    assert.deepEqual(fs.readdirSync(parent), ["nested"]);
+    assert.deepEqual(fs.readdirSync(nested), []);
+  }
+
+  env.HANDOFF_DIR = nested;
+  run("export");
+  const packet = path.join(nested, "events.sqlite");
+  env.HANDOFF_SHA256 = digest(packet);
+  env.ARCHIVE_DIR = parent;
+  run("init-archive", false, { ARCHIVE_DIR: parent + "/" });
+  assert.deepEqual(fs.readdirSync(parent), ["nested"]);
+  run("init-archive", true, { HANDOFF_DIR: undefined });
+  const archive = path.join(parent, "archive.sqlite");
+  env.ARCHIVE_SHA256 = digest(archive);
+  run("receive", false, { ARCHIVE_DIR: parent + "///" });
+  run("purge", false, { ARCHIVE_DIR: parent + "/." });
+  assert.equal(digest(archive), env.ARCHIVE_SHA256);
+  env.ARCHIVE_DIR = scratch();
+  run("init-archive", true, { ARCHIVE_SHA256: "" });
+  env.ARCHIVE_SHA256 = digest(path.join(env.ARCHIVE_DIR, "archive.sqlite"));
+  run("receive");
+  env.AUDIT_RELEASE = JSON.stringify({ data: env.DATA_SHA256, audit: env.AUDIT_SHA256, generation: 0,
+    last: rows.length, received: env.HANDOFF_SHA256, restored: true, authorized: true });
+  run("next", false, { NEXT_AUDIT_DIR: parent + "/." });
+  const next = path.join(nested, "next");
+  fs.mkdirSync(next, { mode: 0o700 });
+  run("next", false, { HANDOFF_DIR: nested + "/", NEXT_AUDIT_DIR: next });
+  assert.deepEqual(fs.readdirSync(next), []);
+  assert.deepEqual(fs.readdirSync(parent).sort(), ["archive.sqlite", "nested"]);
+  assert.deepEqual(fs.readdirSync(nested).sort(), ["events.sqlite", "next"]);
+  assert.equal(digest(packet), env.HANDOFF_SHA256);
+  run("next");
+});

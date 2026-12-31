@@ -2,7 +2,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { auditSchema, privateFile, recorder, storage } from "./audit.mjs";
+import { auditSchema, privateFile, recorder, separate, storage } from "./audit.mjs";
 import { definitions, openStore, transaction, verify, verifyAudit } from "./store.mjs";
 
 const env = process.env;
@@ -20,12 +20,6 @@ function checkedNumber(text) {
   const value = Number(text);
   requireMatch(String(value) === text && Number.isSafeInteger(value) && value >= 0);
   return value;
-}
-
-function separate(...dirs) {
-  for (const [i, dir] of dirs.entries()) {
-    requireMatch(dirs.slice(i + 1).every(other => dir !== other && !dir.startsWith(other + "/") && !other.startsWith(dir + "/")));
-  }
 }
 
 function locked(file, readOnly, check, work) {
@@ -197,16 +191,18 @@ function eraseUnsettled(generation) {
 function run(command) {
   process.umask(0o077);
   requireMatch(process.argv.length === 3);
-  if (command === "init-archive" || command === "purge") return archive(command);
+  if (command === "init-archive" || command === "purge") {
+    if (env.HANDOFF_DIR !== undefined) separate(env.HANDOFF_DIR, env.ARCHIVE_DIR);
+    return archive(command);
+  }
   const generation = checkedNumber(env.AUDIT_GENERATION);
   requireMatch(generation < 2147483647);
   if (command === "receive") return receive(generation);
   if (command === "erase-unsettled") return eraseUnsettled(generation);
   requireMatch(command === "export" || command === "next");
-  const dirs = [env.DATA_DIR, env.AUDIT_DIR, env.HANDOFF_DIR];
+  const dirs = [env.HANDOFF_DIR];
   if (command === "next") dirs.push(env.NEXT_AUDIT_DIR);
-  separate(...dirs);
-  const { paths, check } = storage(env.DATA_DIR, false, env);
+  const { paths, check } = storage(env.DATA_DIR, false, env, ...dirs);
   locked(paths[0], true, check, data => locked(paths[1], true, check, audit => {
     const last = current(audit, generation);
     const { sending, unknown } = unsettled(data);
