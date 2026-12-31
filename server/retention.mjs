@@ -192,7 +192,8 @@ function run(command) {
   process.umask(0o077);
   requireMatch(process.argv.length === 3);
   if (command === "init-archive" || command === "purge") {
-    if (env.HANDOFF_DIR !== undefined) separate(env.HANDOFF_DIR, env.ARCHIVE_DIR);
+    if (env.HANDOFF_DIR === undefined) separate(env.ARCHIVE_DIR);
+    else separate(env.HANDOFF_DIR, env.ARCHIVE_DIR);
     return archive(command);
   }
   const generation = checkedNumber(env.AUDIT_GENERATION);

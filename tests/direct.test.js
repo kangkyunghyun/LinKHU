@@ -1969,3 +1969,58 @@ test("storage, receipt and rotation check both directions of directory containme
   assert.equal(digest(packet), env.HANDOFF_SHA256);
   run("next");
 });
+
+for (const command of ["init-archive", "purge"]) {
+  test(`standalone ${command} rejects a link followed by .. before touching either archive`, async t => {
+    const f = await fixture(t);
+    const { env, run, close, scratch, inspect, digest, packet } = offline(t, f);
+    close();
+    const root = scratch();
+    const mounted = path.join(root, "mounted");
+    const target = path.join(mounted, "current-v1");
+    const dirs = [path.join(root, "kept"), path.join(mounted, "kept")];
+    for (const dir of [mounted, target, ...dirs]) fs.mkdirSync(dir, { mode: 0o700 });
+    fs.symlinkSync(target, path.join(root, "current"));
+    const ambiguous = root + "/current/../kept";
+    assert.equal(path.resolve(ambiguous), dirs[0]);
+    assert.equal(fs.realpathSync.native(ambiguous), dirs[1]);
+    const files = dirs.map(dir => path.join(dir, "archive.sqlite"));
+    const counts = () => files.map(file => inspect(file, db => db.prepare("SELECT count(*) n FROM retained").get().n));
+    if (command === "purge") {
+      env.ARCHIVE_DIR = dirs[0];
+      run("export");
+      env.HANDOFF_SHA256 = digest(packet);
+      run("init-archive", true, { HANDOFF_DIR: undefined });
+      env.ARCHIVE_SHA256 = digest(files[0]);
+      run("receive");
+      env.ARCHIVE_NEXT = "1";
+      inspect(files[0], db => db.exec("UPDATE retained SET retain_until=unixepoch()"));
+      fs.copyFileSync(files[0], files[1]);
+      env.ARCHIVE_SHA256 = digest(files[0]);
+      assert.deepEqual(counts(), [2, 2]);
+    }
+    const before = fs.readdirSync(root, { recursive: true }).sort();
+    run(command, false, { HANDOFF_DIR: undefined, ARCHIVE_DIR: ambiguous });
+    assert.deepEqual(fs.readdirSync(root, { recursive: true }).sort(), before);
+    if (command === "purge") {
+      assert.ok(files.every(file => digest(file) === env.ARCHIVE_SHA256));
+      assert.deepEqual(counts(), [2, 2]);
+      run("purge", true, { HANDOFF_DIR: undefined, ARCHIVE_DIR: dirs[1] + "/" });
+      assert.deepEqual(counts(), [2, 0]);
+    }
+  });
+}
+
+test("a dangling audit link prevents creation of the intake file", async t => {
+  const { openStore } = await import("../server/store.mjs");
+  const f = await fixture(t);
+  const { scratch } = offline(t, f);
+  const data = scratch();
+  const audit = scratch();
+  const link = path.join(audit, "audit.sqlite");
+  fs.symlinkSync("missing", link);
+  assert.throws(() => openStore(data, true, { ...f.config, AUDIT_DIR: audit }));
+  assert.deepEqual(fs.readdirSync(data), []);
+  assert.deepEqual(fs.readdirSync(audit), ["audit.sqlite"]);
+  assert.equal(fs.readlinkSync(link), "missing");
+});

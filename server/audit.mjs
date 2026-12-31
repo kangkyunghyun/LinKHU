@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, existsSync, lstatSync, openSync, readdirSync, readSync, realpathSync } from "node:fs";
+import { closeSync, constants, lstatSync, openSync, readdirSync, readSync, realpathSync } from "node:fs";
 import { isIP } from "node:net";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -85,7 +85,7 @@ export function storage(dir, init, config, ...destinations) {
   const paths = [join(dir, "intake.sqlite"), join(audit, "audit.sqlite")];
   if (init) {
     paths.forEach(requireClean);
-    if (paths.some(path => existsSync(path))) throw Error("Already initialized");
+    if (paths.some(path => lstatSync(path, { throwIfNoEntry: false }))) throw Error("Already initialized");
   }
   const approved = [config.DATA_SHA256, config.AUDIT_SHA256];
   const guards = paths.map((path, i) => privateFile(path, init, approved[i]));
