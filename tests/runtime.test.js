@@ -14,7 +14,7 @@ test("manual approval binds one command, pod, volume and complete pair", async (
   assert.deepEqual(parse(record), { data, audit, target: undefined });
   for (const line of ["", record.trim(), record + record, record + " ", record.replace(data, audit),
     record.replace(uid, uid.slice(1)), record.replace(marker, data), record.replace(audit, "x"),
-    record.replace("check", "serve"), record.replace("\n", "\r\n")]) assert.throws(() => parse(line));
+    record.replace("check", "serve"), record.slice(0, -1) + "\r\n"]) assert.throws(() => parse(line));
   for (const cmd of ["init", "publication", "stopped", "erase"]) {
     const line = record.replace("check", cmd);
     assert.throws(() => approval(line, cmd, uid, marker));
