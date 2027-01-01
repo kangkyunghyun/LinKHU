@@ -1,5 +1,5 @@
 import { authorized, mailAddress, readBody } from "../workers/promotions.mjs";
-import { effective, kinds, purpose, scopes, sections } from "../landing/promote/rights/policy.mjs";
+import { effective, kinds, purpose, releaseVersion, scopesFor, sections } from "../landing/promote/rights/policy.mjs";
 
 const SQLITE_FULL = 13;
 const empty = status => new Response(null, { status });
@@ -8,10 +8,10 @@ function valid(data, policy) {
   return data && Object.keys(data).length === 9 && typeof data.id === "string"
     && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(data.id)
     && typeof data.email === "string" && data.email.length <= 254 && mailAddress.test(data.email)
-    && kinds.includes(data.kind) && scopes.includes(data.scope)
+    && kinds.includes(data.kind) && scopesFor(data.kind).includes(data.scope)
     && Array.isArray(data.sections) && data.sections.every(section => sections.includes(section))
     && new Set(data.sections).size === data.sections.length && (data.kind === "열람") === !!data.sections.length
-    && data.consent === (policy[purpose(data.kind)].consent || policy.connection.consent)
+    && data.consent === policy[purpose(data.kind)].consent
     && data.transfer === true;
 }
 
@@ -19,12 +19,12 @@ export async function rights(request, store, peer, limiter, policy, origin, enab
   const active = () => enabled() && effective(policy) && policy.origin === origin;
   if (!active()) return empty(503);
   if (!limiter.limit({ key: request.method + ":" + peer }).success) return empty(429);
-  if (request.method === "GET") return Response.json({ generation: store.rightsGeneration(), version: policy.version });
+  if (request.method === "GET") return Response.json({ generation: store.rightsGeneration(), version: await releaseVersion(policy) });
   if (!/^text\/plain(?:;charset=utf-8)?$/i.test(request.headers.get("Content-Type"))) return empty(415);
   const body = await readBody(request, 1024);
   if (!body.ok) return body;
   const data = await body.json().catch(() => null);
-  if (!active() || !data || data.version !== policy.version || typeof data.generation !== "string") return empty(409);
+  if (!data || data.version !== await releaseVersion(policy) || !active() || typeof data.generation !== "string") return empty(409);
   if (!valid(data, policy)) return empty(400);
   try {
     return empty(store.receiveRights(data) ? 204 : 409);

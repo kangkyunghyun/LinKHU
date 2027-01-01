@@ -3276,7 +3276,8 @@ test("two admin screens can claim only the attempt each actually displayed", asy
 });
 
 test("rights desk reads only requests, confirms disposal and clears the reply address on logout", async () => {
-  const row = { record_key: "a".repeat(32), kind: "삭제", scope: "전체", email: "reply@example.org",
+  const row = { record_key: "a".repeat(32), kind: "삭제", scope: "잘못 받은 안내 메일의 내 주소", email: "reply@example.org",
+    version: "test", consent: 0, transfer: 1,
     received: Date.parse("2026-02-23T15:00:00Z") };
   const calls = [];
   for (const proceed of [false, true]) {
@@ -3294,6 +3295,8 @@ test("rights desk reads only requests, confirms disposal and clears the reply ad
     const label = "2026-02-24 00:00:00.000 (한국 시각) · 이 목록 1번 · aaaaaaaa";
     assert.ok(queue.children[1].textContent.startsWith(label));
     assert.match(queue.children[1].textContent, /접수.*2026-03-05까지 안내 점검.*reply@example.org/);
+    assert.match(queue.children[0].textContent, /최초 요구.*함께.*타인 신청/);
+    assert.match(queue.children[1].textContent, /삭제.*잘못 받은 안내 메일의 내 주소.*판본 test.*수집·이용 동의 없음.*이번 일본 이전 동의 있음/);
     assert.match(queue.children[2].textContent, /2번 · bbbbbbbb/);
     queue.children[1].children[0].onclick();
     await new Promise(setImmediate);

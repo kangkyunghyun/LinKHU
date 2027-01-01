@@ -920,8 +920,14 @@ const rightsPolicy = {
   misdelivery: { basis: "recipient", consent: true }, connection: { basis: "connection", consent: false },
 };
 
+let fixtureVersion;
+test.before(async () => {
+  const { releaseVersion } = await import("../landing/promote/rights/policy.mjs");
+  fixtureVersion = await releaseVersion(rightsPolicy);
+});
+
 function rightsData(generation, changes) {
-  return { id: crypto.randomUUID(), generation, version: rightsPolicy.version, kind: "열람", scope: "전체",
+  return { id: crypto.randomUUID(), generation, version: fixtureVersion, kind: "열람", scope: "전체",
     sections: ["항목과 내용", "수집 및 이용 목적", "보유 및 이용 기간", "제3자 제공 현황", "동의 사실과 내용"],
     email: "rights@example.org", consent: false, transfer: true, ...changes };
 }
@@ -931,7 +937,8 @@ test("rights intake needs a separate complete effective release and an exact sou
   f.config.RIGHTS_ENABLED = "true";
   assert.equal((await f.call("/rights")).status, 503);
   const { createApp } = await import("../server/direct.mjs");
-  for (const invalid of [{ approved: false }, { version: "" }, { since: "2099-12-31T23:59:59.000Z" },
+  for (const invalid of [{ approved: false }, { rights: { basis: "r", consent: true } },
+    { connection: { basis: "c", consent: true } }, { version: "" }, { since: "2099-12-31T23:59:59.000Z" },
     { since: "invalid" }, { contact: " " }, { recipient: "" }, { origin: "https://other.example.org" },
     { retention: "" }, { misdelivery: null }, { inquiry: null }, { connection: {} }, { copies: "" }, { reply: "" }]) {
     f.app = await createApp(f.store, f.config, null, { ...rightsPolicy, ...invalid });
@@ -948,7 +955,7 @@ test("rights intake needs a separate complete effective release and an exact sou
   const response = await f.call("/rights");
   assert.equal(response.headers.get("Access-Control-Allow-Origin"), formOrigin);
   assert.equal(response.headers.get("Cache-Control"), "no-store");
-  assert.deepEqual(await response.json(), { generation: f.store.rightsGeneration(), version: rightsPolicy.version });
+  assert.deepEqual(await response.json(), { generation: f.store.rightsGeneration(), version: fixtureVersion });
   assert.equal((await f.call("/intake")).status, 503);
   assert.equal(f.mail.length, 0);
 });
@@ -973,7 +980,8 @@ test("rights requests use bounded choices, purpose-specific consent and independ
   assert.equal((await f.admin("/rights/0")).status, 200);
   assert.equal(f.store.db.prepare("SELECT count(*) n FROM rights_requests").get().n, 0);
   for (const kind of ["정정", "삭제", "처리 정지", "동의 철회", "이의 제기", "오발송 신고", "번호 분실", "일반 문의"]) {
-    const response = await post({ kind, sections: [], consent: ["오발송 신고", "번호 분실", "일반 문의"].includes(kind) });
+    const scope = kind === "동의 철회" ? "홍보 두 동의 모두" : "안내 메일";
+    const response = await post({ kind, scope, sections: [], consent: ["오발송 신고", "번호 분실", "일반 문의"].includes(kind) });
     assert.equal(response.status, 204);
     assert.equal(await response.text(), "");
   }
@@ -999,7 +1007,7 @@ test("rights duplicate, restart, late replay, human audit and separate destructi
   assert.deepEqual(responses.map(r => r.status), [204, 204]);
   assert.equal((await f.call("/rights", JSON.stringify({ ...request, email: "other@example.org" }))).status, 409);
   const first = f.store.db.prepare("SELECT * FROM rights_requests").get();
-  assert.equal(first.version, rightsPolicy.version);
+  assert.equal(first.version, fixtureVersion);
   assert.equal(first.transfer, 1);
   assert.equal(first.consent, 0);
   assert.ok(Math.abs(first.received - Date.now()) < 10000);
@@ -1059,7 +1067,7 @@ async function rightsScreen(fetch, policy = rightsPolicy) {
   const source = fs.readFileSync(path.join(directory, "form.js"), "utf8").replace(/^import .*;\n/, "");
   const window = new EventTarget();
   const element = () => ({
-    children: [], append(...items) { this.children.push(...items); }, add() {},
+    children: [], append(...items) { this.children.push(...items); }, add(option) { this.children.push(option.value); },
     focus() { this.focused = true; }, reset() {},
   });
   const elements = { kind: element(), scope: element(), email: element(), japan: element(), use: element() };
@@ -1069,9 +1077,135 @@ async function rightsScreen(fetch, policy = rightsPolicy) {
     terms: element(), reply: element(), "use-label": element() };
   const document = { getElementById: id => ids[id], createElement: element };
   require("node:vm").runInNewContext(source, { ...options, approvedRights: policy, fetch, window, document,
-    crypto, AbortSignal, AbortController, Option: function () {} });
+    crypto, AbortSignal, AbortController, Option: function (value) { this.value = value; } });
+  elements.scope.value = "전체";
   return { form, ids, window, ...elements, submit: () => form.onsubmit({ preventDefault() {} }) };
 }
+
+test("rights choices agree across the screen, API, storage and desk for each approved basis", async t => {
+  const common = ["홍보 신청", "상태 조회", "안내 메일", "일본 이전", "미국 이전", "전체"];
+  const records = [...common, "본인 처리 기록과 대조값"];
+  const own = [...records, "잘못 받은 안내 메일의 내 주소"];
+  const choices = {
+    "열람": own, "정정": records, "삭제": own, "처리 정지": own,
+    "동의 철회": ["홍보 수집·이용만", "홍보 국외 이전만(일본·미국)", "홍보 두 동의 모두",
+      "이전 문의·신고 수집·이용", "이전 권리 요청의 일본 이전"],
+    "이의 제기": records, "오발송 신고": ["안내 메일"], "번호 분실": common.slice(0, 3), "일반 문의": common,
+  };
+  for (const inquiry of [true, false]) for (const misdelivery of [true, false]) {
+    const policy = { ...rightsPolicy, inquiry: { basis: "question", consent: inquiry },
+      misdelivery: { basis: "report", consent: misdelivery } };
+    const f = await fixture(t, null, false, policy);
+    f.config.RIGHTS_ENABLED = "true";
+    let peer = 0;
+    const call = body => f.call("/rights", body, "192.0.2." + (1 + Math.floor(peer++ / 4)));
+    const { version, generation } = await (await call()).json();
+    const expected = [];
+    for (const [kind, scopes] of Object.entries(choices)) {
+      const consent = kind === "오발송 신고" ? misdelivery : ["번호 분실", "일반 문의"].includes(kind) && inquiry;
+      const sections = kind === "열람" ? ["항목과 내용"] : [];
+      for (const scope of new Set(Object.values(choices).flat())) {
+        const data = rightsData(generation, { kind, scope, consent, sections, version });
+        const post = changes => call(JSON.stringify({ ...data, ...changes }));
+        if (!scopes.includes(scope)) {
+          assert.equal((await post({})).status, 400, kind + scope);
+          continue;
+        }
+        assert.equal((await post({ consent: !consent })).status, 400);
+        assert.equal((await post({ transfer: false })).status, 400);
+        const calls = [];
+        const s = await rightsScreen(async (_, options) => {
+          calls.push(options.body);
+          const response = await call(options.body);
+          if (calls.length === 2) throw Error("lost");
+          return response;
+        }, policy);
+        assert.deepEqual(s.kind.children, Object.keys(choices));
+        s.kind.value = kind;
+        s.kind.onchange();
+        assert.deepEqual(s.scope.children, scopes);
+        s.email.value = data.email;
+        s.scope.value = scope;
+        if (sections.length) s.ids.sections.children[0].children[0].checked = true;
+        s.use.checked = s.japan.checked = true;
+        s.scope.onchange();
+        assert.equal(s.use.checked, false);
+        assert.equal(s.japan.checked, false);
+        assert.equal(s.use.required, consent);
+        assert.equal(s.ids["use-label"].hidden, !consent);
+        s.use.checked = consent;
+        await s.submit();
+        s.japan.checked = true;
+        if (consent) {
+          s.use.checked = false;
+          await s.submit();
+          s.use.checked = true;
+        }
+        assert.equal(calls.length, 0);
+        await s.submit();
+        const first = f.store.db.prepare("SELECT * FROM rights_requests ORDER BY rowid DESC LIMIT 1").get();
+        assert.equal(first.id, JSON.parse(calls[1]).id);
+        s.email.value = "other@example.org";
+        s.email.oninput();
+        s.use.checked = consent;
+        s.japan.checked = true;
+        await s.submit();
+        assert.equal(calls.length, 2);
+        s.email.value = data.email;
+        s.email.oninput();
+        s.use.checked = consent;
+        s.japan.checked = true;
+        await s.submit();
+        assert.equal(s.form.hidden, true);
+        assert.deepEqual(calls, [undefined, calls[1], undefined, calls[1]]);
+        assert.deepEqual(f.store.db.prepare("SELECT * FROM rights_requests WHERE id=?").get(first.id), first);
+        expected.push({ kind, scope, consent: Number(consent), transfer: 1, version, sections: sections.join(", ") });
+      }
+    }
+    const rows = await (await f.admin("/rights/0")).json();
+    while (rows.length < expected.length) {
+      const next = await (await f.admin("/rights/next", rows.at(-1).record_key)).json();
+      assert.ok(next.length);
+      rows.push(...next);
+    }
+    assert.deepEqual(rows.map(({ kind, scope, consent, transfer, version, sections }) =>
+      ({ kind, scope, consent, transfer, version, sections })), expected);
+    assert.equal(f.mail.length, 0);
+    assert.equal(f.store.db.prepare("SELECT count(*) n FROM applications").get().n, 0);
+  }
+});
+
+test("rights wording drift blocks the body and old withdrawals remain readable without reinterpretation", async t => {
+  const f = await fixture(t, null, false, rightsPolicy);
+  f.config.RIGHTS_ENABLED = "true";
+  const generation = f.store.rightsGeneration();
+  const { releaseVersion } = await import("../landing/promote/rights/policy.mjs");
+  for (const change of [{ reply: "different" }, { rights: { basis: "changed", consent: false } }]) {
+    const policy = { ...rightsPolicy, ...change };
+    const calls = [];
+    const s = await rightsScreen((_, options) => {
+      calls.push(options.body);
+      return f.call("/rights", options.body);
+    }, policy);
+    s.kind.value = "삭제";
+    s.kind.onchange();
+    s.scope.value = "전체";
+    s.japan.checked = true;
+    await s.submit();
+    assert.deepEqual(calls, [undefined]);
+    assert.equal(s.japan.checked, false);
+    const version = await releaseVersion(policy);
+    assert.equal((await f.call("/rights", JSON.stringify(rightsData(generation, { version })))).status, 409);
+  }
+  const old = rightsData(generation, { version: rightsPolicy.version, kind: "동의 철회", scope: "일본 이전", sections: [] });
+  assert.equal((await f.call("/rights", JSON.stringify(old))).status, 409);
+  assert.equal(f.store.receiveRights(old), true);
+  await f.start(false);
+  const rows = await (await f.admin("/rights/0")).json();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].version, old.version);
+  assert.equal(rows[0].scope, old.scope);
+});
 
 test("rights form stays local until confirmation and recovers a lost receipt without resending automatically", async t => {
   const f = await fixture(t, null, false, rightsPolicy);
@@ -1192,7 +1326,7 @@ test("rights check and post failures distinguish a refusal from an uncertain rec
     const screen = await rightsScreen(async () => {
       if (++calls === 1) {
         if (failure === "get") throw Error("offline");
-        return Response.json({ version: rightsPolicy.version, generation: "1".repeat(32) });
+        return Response.json({ version: fixtureVersion, generation: "1".repeat(32) });
       }
       return new Response(null, { status: failure });
     });
@@ -1253,7 +1387,7 @@ test("rights uncertainty survives changed sections, failed checks, refusals and 
       return new Response(null, { status: [503, 429, 409][posts.length - 1] });
     }
     if (++checks === 2) throw Error();
-    return Response.json({ version: rightsPolicy.version, generation: (checks === 5 ? "b" : "a").repeat(32) });
+    return Response.json({ version: fixtureVersion, generation: (checks === 5 ? "b" : "a").repeat(32) });
   });
   s.kind.value = "열람";
   s.kind.onchange();
@@ -1286,7 +1420,7 @@ test("rights withdrawal or edits while awaiting the check or receipt cannot conf
         await gate.promise;
       }
       return options.body ? new Response(null, { status: 204 })
-        : Response.json({ version: rightsPolicy.version, generation: "c".repeat(32) });
+        : Response.json({ version: fixtureVersion, generation: "c".repeat(32) });
     });
     s.kind.value = "삭제";
     s.kind.onchange();
@@ -1310,7 +1444,7 @@ test("a definitive first rights refusal releases the request after reconfirmatio
   for (const status of [400, 409, 413, 415, 429, 507]) {
     const posts = [];
     const s = await rightsScreen(async (_, options) => {
-      if (!options.body) return Response.json({ version: rightsPolicy.version, generation: "a".repeat(32) });
+      if (!options.body) return Response.json({ version: fixtureVersion, generation: "a".repeat(32) });
       posts.push(JSON.parse(options.body));
       return new Response(null, { status: posts.length === 1 ? status : 204 });
     });
@@ -1379,7 +1513,7 @@ test("an edit during a rights check cannot replace the first payload and an unse
   let calls = 0;
   const s = await rightsScreen(async (_, options) => {
     if (++calls === 1) await gate.promise;
-    if (!options.body) return Response.json({ version: rightsPolicy.version, generation: "a".repeat(32) });
+    if (!options.body) return Response.json({ version: fixtureVersion, generation: "a".repeat(32) });
     assert.equal(JSON.parse(options.body).kind, "정정");
     return new Response(null, { status: 204 });
   });

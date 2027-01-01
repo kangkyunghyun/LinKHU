@@ -114,7 +114,7 @@ function showRights(after, key) {
     login.hidden = true;
     desk.hidden = get("logout").hidden = false;
     const summary = document.createElement("p");
-    summary.textContent = rows.length ? "한 탭에서만 처리하고 목록이 바뀌면 처음부터 확인하세요. 오발송은 즉시 확인하세요. 통상 10일 내 안내하며 정지·철회 불가 사유는 지체 없이 알리세요."
+    summary.textContent = rows.length ? "한 탭에서만 처리하고 목록이 바뀌면 처음부터 확인하세요. 오발송은 즉시 확인하세요. 오수신자 본인 주소에 관한 요구는 최초 요구 시점부터 신고와 권리 절차를 함께 진행하세요. 재접수나 추가 동의 없이 필요한 조치를 확인하고 타인 신청에 대한 권한은 따로 확인하세요. 구판 철회는 범위를 확인하고 남은 동의로 처리를 재개하지 마세요. 통상 10일 내 안내하며 정지·철회 불가 사유는 지체 없이 알리세요."
       : after ? "다음 요청이 없어요. 처음부터 다시 확인해 주세요." : "남은 요청이 없어요.";
     queue.append(summary);
     for (const [index, row] of rows.entries()) {
@@ -122,7 +122,9 @@ function showRights(after, key) {
       const time = new Date(row.received + 9 * 3600000).toISOString().slice(0, 23).replace("T", " ");
       const label = time + " (한국 시각) · 이 목록 " + (index + 1) + "번 · " + row.record_key.slice(0, 8);
       item.textContent = label + " 접수 · " + date(row.received + 9 * 86400000) + "까지 안내 점검 · " + row.kind + " · " + row.scope
-        + (row.sections ? " · " + row.sections : "") + " · " + row.email;
+        + (row.sections ? " · " + row.sections : "") + " · " + row.email
+        + (row.version ? " · 판본 " + row.version + " · 수집·이용 동의 " + (row.consent ? "있음" : "없음")
+          + " · 이번 일본 이전 동의 " + (row.transfer ? "있음" : "없음") : " · 판본과 동의 기록 별도 확인");
       const button = document.createElement("button");
       button.textContent = "처리 완료 후 파기";
       button.setAttribute("aria-label", label + " 처리 완료 후 파기");
