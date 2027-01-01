@@ -212,7 +212,7 @@ export function openStore(dir, initialize = false, config = {}) {
               record("409");
               return new Response(null, { status: 409 });
             }
-            const rows = db.prepare(`SELECT record_key,received,kind,scope,sections,email FROM rights_requests
+            const rows = db.prepare(`SELECT record_key,received,kind,scope,sections,email,version,consent,transfer FROM rights_requests
               WHERE rowid>? ORDER BY rowid LIMIT 20`).all(after);
             record("200", rows.map(row => row.record_key));
             return Response.json(rows);

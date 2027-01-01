@@ -27,7 +27,10 @@
     <form id="rights" hidden method="post" autocomplete="off">
       <fieldset disabled>
         <legend>요청 내용</legend>
+        <p>잘못 받은 메일만 신고하려면 ‘오발송 신고’를 고르세요. 내 주소도 확인하거나 지우거나 사용을 멈추려면 ‘열람’, ‘삭제’, ‘처리 정지’ 중 하나와 ‘잘못 받은 안내 메일의 내 주소’를 고르세요. 담당자가 처음 요구한 때부터 신고와 권리 요청을 함께 살펴요. 여러 조치가 필요하면 다시 접수하지 않아도 담당자가 확인해요.</p>
+        <p>내 주소를 확인해도 다른 사람의 신청을 보거나 바꿀 수는 없어요. 내 정보의 처리 이력을 확인하려면 ‘본인 처리 기록과 대조값’을 고르세요. 대조값은 보내지 마세요.</p>
         <label>종류<select name="kind" required><option value="">선택해 주세요</option></select></label>
+        <p>‘동의 철회’는 이전에 한 동의 중 철회할 범위를 고르세요. 이번 요청을 일본으로 보내는 동의는 별도예요.</p>
         <label>대상<select name="scope" required><option value="">선택해 주세요</option></select></label>
         <div id="sections" role="group" aria-label="열람할 내용" hidden>
           <p>열람할 내용을 하나 이상 선택해 주세요.</p>
@@ -39,7 +42,7 @@
         <p id="terms"></p>
         <p>동의하지 않으려면 선택하지 마세요. 이 웹 요청만 제한되며 위 이메일로 문의할 수 있어요.</p>
         <label class="check" id="use-label" hidden><input name="use" type="checkbox">위 안내에서 동의가 필요한 개인정보 수집·이용에 동의합니다.</label>
-        <label class="check"><input name="japan" type="checkbox" required>이 요청을 위해 위 항목을 일본으로 이전하는 데 동의합니다.</label>
+        <label class="check"><input name="japan" type="checkbox" required>이번 요청을 위해 위 항목을 일본으로 이전하는 데 동의합니다.</label>
         <button type="submit">권리 요청 보내기</button>
       </fieldset>
     </form>

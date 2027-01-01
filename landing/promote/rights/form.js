@@ -1,4 +1,4 @@
-import { approvedRights, effective, kinds, purpose, scopes, sections } from "./policy.mjs";
+import { approvedRights, effective, kinds, purpose, releaseVersion, scopesFor, sections } from "./policy.mjs";
 
 const get = id => document.getElementById(id);
 const policy = approvedRights;
@@ -13,7 +13,12 @@ function setup(form) {
   const result = get("result");
   const group = get("sections");
   for (const value of kinds) kind.add(new Option(value, value));
-  for (const value of scopes) scope.add(new Option(value, value));
+  function chooseKind() {
+    scope.length = 1;
+    for (const value of scopesFor(kind.value)) scope.add(new Option(value, value));
+    scope.disabled = !kind.value;
+    update();
+  }
   const checks = sections.map(value => {
     const label = document.createElement("label");
     label.className = "check";
@@ -24,8 +29,8 @@ function setup(form) {
     group.append(label);
     return box;
   });
-  get("reply").textContent = policy.reply;
-  get("terms").textContent = `보내기를 누르면 일본의 ${policy.recipient}(${policy.contact})에 HTTPS로 전송합니다. 먼저 접속 IP와 요청 경로 등 연결 정보를 보내 접수 가능 여부를 확인하고, 확인 후 종류·대상·열람 선택·회신 주소와 중복 방지값·동의 기록을 보내 요청을 접수하고 처리합니다. ${policy.retention} ${policy.copies}`;
+  get("reply").textContent = `안내 판본 ${policy.version} · ${policy.reply}`;
+  get("terms").textContent = `보내기를 누르면 일본의 ${policy.recipient}(${policy.contact})에 HTTPS로 전송합니다. 먼저 IP 주소, 요청 경로, 출처와 브라우저 연결 정보가 전달되고 안내 판본과 접수 기준값을 확인합니다. 일치하면 종류, 대상, 열람 선택, 회신 주소, 판본, 기준값, 중복 방지값과 동의 여부를 보냅니다. 요청을 처리하기 위해 최초 접수 시각과 대조값도 기록합니다. ${policy.retention} ${policy.copies}`;
   let current;
   let pending;
   const retry = "접수 여부를 확인하지 못했어요. 이 화면에서 처음 보낸 내용 그대로만 다시 보낼 수 있어요. 새 탭이나 새로고침 뒤에는 중복될 수 있으니 위 이메일로 문의해 주세요.";
@@ -33,20 +38,21 @@ function setup(form) {
   function matches(data) {
     return kind.value === data.kind && scope.value === data.scope && email.value === data.email
       && checks.every(box => !!box.checked === data.sections.includes(box.value))
-      && policy.version === data.version && use.checked === data.consent && japan.checked === data.transfer;
+      && use.checked === data.consent && japan.checked === data.transfer;
   }
   function update() {
     group.hidden = kind.value !== "열람";
     if (group.hidden) for (const box of checks) box.checked = false;
     const selected = kind.value && policy[purpose(kind.value)];
     get("basis").textContent = [selected?.basis, policy.connection.basis].filter(Boolean).join(" ");
-    use.required = !!selected?.consent || policy.connection.consent;
+    use.required = !!selected?.consent;
     get("use-label").hidden = !use.required;
     use.checked = japan.checked = false;
   }
-  kind.onchange = scope.onchange = update;
+  kind.onchange = chooseKind;
+  scope.onchange = update;
   email.oninput = group.onchange = update;
-  update();
+  chooseKind();
   fields.disabled = form.hidden = false;
   get("closed").hidden = true;
 
@@ -71,8 +77,9 @@ function setup(form) {
   form.onsubmit = async event => {
     event.preventDefault();
     if (current || form.hidden || !effective(policy) || !form.reportValidity()
-      || !japan.checked || (use.required && !use.checked)) return;
+      || !japan.checked || use.checked !== policy[purpose(kind.value)].consent) return;
     if (pending && !matches(pending)) return show(changed);
+    if (!scopesFor(kind.value).includes(scope.value)) return;
     const selected = checks.filter(box => box.checked).map(box => box.value);
     if (!group.hidden && !selected.length) {
       show("열람할 내용을 하나 이상 선택해 주세요.");
@@ -80,7 +87,7 @@ function setup(form) {
       return;
     }
     const data = pending || { kind: kind.value, scope: scope.value, email: email.value, sections: selected,
-      version: policy.version, consent: use.checked, transfer: true };
+      consent: use.checked, transfer: true };
     const controller = new AbortController();
     current = controller;
     const options = { credentials: "omit", cache: "no-store", redirect: "error", referrerPolicy: "no-referrer",
@@ -93,19 +100,20 @@ function setup(form) {
       const check = await fetch(url, options);
       if (!check.ok) throw Error();
       const { version, generation } = await check.json();
+      const expected = await releaseVersion(policy);
       if (current !== controller) return;
       if (!matches(data)) {
         update();
         return show(pending ? retry : "입력이 달라져 요청 내용을 보내지 않았어요. 다시 확인해 주세요.");
       }
-      if (version !== policy.version || typeof generation !== "string" || !/^[a-f0-9]{32}$/.test(generation)
+      if (version !== expected || (pending && version !== pending.version) || typeof generation !== "string" || !/^[a-f0-9]{32}$/.test(generation)
         || (pending && generation !== pending.generation) || !effective(policy)) {
         update();
         return show(pending ? "이전 요청의 접수 여부는 확인되지 않았어요. 위 이메일로 문의해 주세요."
           : "요청 내용을 보내지 않았어요. 새로고침한 뒤 안내를 다시 확인해 주세요.");
       }
       const earlier = !!pending;
-      pending ??= { ...data, id: crypto.randomUUID(), generation };
+      pending ??= { ...data, version, id: crypto.randomUUID(), generation };
       sending = true;
       const response = await fetch(url, { ...options, method: "POST", body: JSON.stringify(pending) });
       if (current !== controller) return;
