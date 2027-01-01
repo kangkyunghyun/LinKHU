@@ -246,3 +246,95 @@ flowchart LR
 | 새 세대 준비 | 수령과 복구 대조 뒤 독립 점검자가 `AUDIT_RELEASE`에 승인한 신청, 감사, 전달 해시(`data`, `audit`, `received`), 세대와 마지막 순번(`generation`, `last`), 복구 확인과 별도 사용 승인(`restored`, `authorized` 모두 참)을 JSON으로 지정함. `next`는 원본과 전달본을 다시 대조하고 `NEXT_AUDIT_DIR`에 실제 신청 저장소 검사 두 행으로 다음 세대를 준비함 |
 | 사용 전 | 새 기록을 남길 근거가 없으면 새 세대 준비도 중지함. 인계, 전환과 파기 증거는 독립 대장에 남김. 기존 세대, 전달 매체와 잔본의 파기를 별도로 확인하고 신청 파일 불변과 새 감사 파일을 대조함. 새 경로, 세대와 새 쌍을 별도로 승인한 뒤에만 사용함 |
 | 기한 관리 | 가장 이른 기한 전에 인계를 마침. `purge`는 보관처에서 사건별 기한에 도달한 행만 지우고 다음 수납 세대는 유지함. 보관 시점으로 기한을 연장하지 않음. 사본과 복구본도 대조함. 한 행의 여러 대상에 다른 파기 시점이 필요하면 자동 처리하지 않고 분리 기준을 먼저 확인함 |
+
+**단독 실행 준비**
+
+[실행 이미지](../../server/Dockerfile)는 Linux ARM64용 공식 Node 22.24.0 bookworm-slim의 플랫폼 매니페스트를 고정한다. 새 패치로 바꿀 때 공식 태그의 ARM64 다이제스트와 실제 런타임 버전, 공유 라이브러리, 배포 라이선스를 대조한다. 추적 파일 사본만 빌드에 제공한다. 최종 이미지에는 실행 파일과 필요한 라이브러리, 서비스 코드와 관리 화면만 둔다. 초기화와 닫힌 기록 인계는 별도 오프라인 작업이다. 이 이미지는 신청, 권리 접수와 메일을 끈다.
+
+1. 독립 점검자가 전용 장치와 실제 마운트 원본, 쓰기 가능 여부, 백업 제외, 이전 실행 종료와 저널 보전을 확인한다. 기저 디스크에는 같은 하위 경로를 만들지 않는다. 전용 루트는 root 소유 0755, 그 안의 `volume-id`는 root 소유 0444 일반 파일에 고유 소문자 16진수 64자와 LF 한 개다. `data`와 `audit`은 UID 10001 소유 0700이며 기존 파일 두 개만 사용한다. 중첩 마운트와 경로 교체를 금지한다. 표식만으로 장치나 최신성을 증명할 수 없다.
+2. 관리 주체 없는 새 파드 하나에 동작 하나만 지정한다. 이미지와 실행 명령 교체, 추가 마운트, 디버그 컨테이너, 임의 실행과 재부착을 제한한다. 서비스 계정에 API 권한을 주지 않는다. 인증된 담당자와 실제 접속지, 보호된 인증 전달을 독립 확인한다. 재시작, 재적용, 예약 실행과 자동 복구를 두지 않는다. 기존 오프라인 도구도 같은 마운트 루트에 비차단 배타 flock을 먼저 잡고 모든 파일을 닫을 때까지 유지한다. 도구 자체는 이 외부 잠금을 강제하지 않으므로 직접 실행을 허용하지 않는다.
+3. [실행 진입부](../../server/runtime.mjs)는 마운트 루트의 배타 잠금을 인계받아 실제 마운트와 표식을 확인한다. 독립 대장에서 새 파드 UID, 동작, 이미지, 장치, 이전 종료와 최신 파일 두 개를 대조하고 승인 사용 시작을 먼저 기록한다. 지정한 운영자가 비TTY 표준 입력에 한 번만 전달하고 입력을 닫는다. 인자, 로그, 파드 설정이나 환경 변수에 승인 쌍을 남기지 않는다.
+4. 입력은 대기 시작 후 60초 안에 EOF까지 384바이트 이하 한 줄이다. 동작, 파드 UID, 장치 표식, 신청 SHA-256, 감사 SHA-256 순으로 ASCII 공백 하나씩 넣고 LF로 끝낸다. 해시는 소문자 16진수 64자다. `serve`와 `check`는 추가 값이 없다. `publication`, `stopped`, `erase`는 마지막에 대상 번호와 최초 접수 밀리초를 덧붙인다. 불완전한 입력, 중복 줄, 지연, 불일치 또는 경합이면 종료한다. 검사도 감사 이력을 바꾸므로 다시 실행하려면 종료 후 별도 인계가 필요하다.
+5. 경로 철수와 신규 요청 차단 뒤 TERM을 보낸다. 진행한 발송 정산과 두 파일 닫힘, 잠금 해제를 확인한다. 앱의 45초 종료 상한보다 긴 유예를 검증한다. 장애 시 원본과 저널을 격리한다. 대장은 승인 소진과 마지막 인계를 증명한다. 그 뒤의 변경이나 복원본의 최신성은 독립된 추가 근거가 필요하다. 입력 한 번, 잠금과 해시 일치만으로 승인 재사용을 판정하지 않는다. 자동 재해시, 재승인과 재송신을 금지한다.
+
+아래는 K3s 1.37과 Traefik 3.7에서 검토할 구조다. 실제 리소스 이름, 용량, 장치, 실행 설정과 이미지를 생략해 적용할 수 없다. 기본 거부부터 적용 가능성을 검토한다. 전용 네임스페이스에서 다른 허용 정책 합산, 노드 예외, CNI 집행, 프록시 주소와 요청 로그 제외를 확인한다. 서버에만 별도 ClusterIP와 정확한 호스트, 경로, TLS를 검토하고 CLI에는 경로를 두지 않는다. 장치 용량과 메모리 한도는 최대 보유량 재개와 동시 만료, 저널과 파일 캐시를 포함해 별도 승인한다.
+
+```yaml
+apiVersion: v1
+kind: PersistentVolume
+metadata: {name: "<volume>"}
+spec:
+  capacity: {storage: "<size>"}
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  claimRef: {namespace: "<namespace>", name: "<claim>"}
+  local: {path: "<dedicated-subdirectory>"}
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - {key: kubernetes.io/hostname, operator: In, values: ["<node>"]}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {namespace: "<namespace>", name: "<claim>"}
+spec:
+  volumeName: "<volume>"
+  storageClassName: ""
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: "<size>"}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {namespace: "<namespace>", name: deny-all}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {namespace: "<namespace>", name: proxy-only}
+spec:
+  podSelector: {matchLabels: {role: serving}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: "<proxy-namespace>"}}
+          podSelector: {matchLabels: {app: "<proxy>"}}
+      ports: [{protocol: TCP, port: 8080}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {namespace: "<namespace>", name: "<single-run>", labels: {role: offline}}
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 60
+  serviceAccountName: "<unprivileged>"
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    seccompProfile: {type: RuntimeDefault}
+  containers:
+    - name: check
+      image: "<verified-image>@sha256:<digest>"
+      imagePullPolicy: Never
+      args: [check]
+      stdin: true
+      stdinOnce: true
+      tty: false
+      env:
+        - name: POD_UID
+          valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: {drop: [ALL]}
+      volumeMounts: [{name: state, mountPath: /state}]
+  volumes:
+    - name: state
+      persistentVolumeClaim: {claimName: "<claim>"}
+```
